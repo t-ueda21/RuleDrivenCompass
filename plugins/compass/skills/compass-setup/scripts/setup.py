@@ -12,6 +12,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+from collections.abc import Iterable
 from contextlib import closing
 from pathlib import Path
 from stat import S_IMODE
@@ -70,10 +71,12 @@ def instruction_bytes(original: bytes, *, claude_import: str = "") -> bytes:
     return bom + text.encode(encoding)
 
 
-def project_files(root: Path) -> dict[Path, bytes]:
-    destination = root / ".compass"
+def framework_files(sources: Iterable[Path]) -> dict[str, bytes]:
+    """Read the common files used by both the installer and the marketplace packager."""
+    if FRAMEWORK.resolve() != FRAMEWORK:
+        raise ValueError(f"配布元のリンクを確認する。{FRAMEWORK}")
     files = {}
-    for source in sorted(FRAMEWORK.rglob("*")):
+    for source in sorted(sources):
         if source.resolve() != source:
             raise ValueError(f"配布元のリンクを確認する。{source}")
         if source.is_dir():
@@ -84,13 +87,23 @@ def project_files(root: Path) -> dict[Path, bytes]:
             raise ValueError(f"配布ファイル名を確認する。{name}")
         if relative.parts[0].casefold() == "records" and name != "records/README.md":
             raise ValueError(f"案件記録が配布物に含まれている。{name}")
-        path = destination / relative
+        if "__pycache__" in relative.parts or source.suffix.lower() in {".pyc", ".pyo"}:
+            continue
+        data = source.read_bytes()
+        files[name] = data.replace(b"\r\n", b"\n") if source.suffix.lower() in TEXT_SUFFIXES else data
+    if "README.md" not in files or "workflow/README.md" not in files:
+        raise ValueError("配布物の README を確認する")
+    return files
+
+
+def project_files(root: Path) -> dict[Path, bytes]:
+    destination = root / ".compass"
+    files = {}
+    for name, data in framework_files(FRAMEWORK.rglob("*")).items():
+        path = destination / name
         if path.resolve() != path or path in files:
             raise ValueError(f"配布先がリンクまたは重複している。{path}")
-        data = source.read_bytes()
-        files[path] = data.replace(b"\r\n", b"\n") if source.suffix.lower() in TEXT_SUFFIXES else data
-    if destination / "README.md" not in files or destination / "workflow/README.md" not in files:
-        raise ValueError("配布物の README を確認する")
+        files[path] = data
     return files
 
 
@@ -185,7 +198,7 @@ def main() -> int:
         with closing(sqlite3.connect(lock, timeout=30)) as guard:
             guard.execute("BEGIN IMMEDIATE")
             count, changed = install(root, args.update)
-        print(f"{root} — 共通ファイル {count} 件、今回の変更 {changed} 件。参照先 .compass/README.md")
+        print(f"{root} に共通ファイル {count} 件を配置。今回の変更 {changed} 件。参照先 .compass/README.md")
     except (OSError, ValueError, sqlite3.Error) as error:
         print(error, file=sys.stderr)
         return 1
@@ -193,4 +206,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())

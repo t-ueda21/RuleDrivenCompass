@@ -1,3 +1,7 @@
 # RDC のプロジェクト指示
 
+クローン直後などで `.compass/README.md` がない場合は、同梱の[セットアップ Skill](plugins/compass/skills/compass-setup/SKILL.md) に従い、このリポジトリのルートに `.compass/` を生成する。
+
 依頼ごとに、作業を開始する前に必ず [`.compass/README.md`](.compass/README.md) を読み、案内されたワークフローの README と該当する Skill を参照する。
+
+共通の Skill・ガイド・テンプレート・スクリプトは [プラグインの原本](plugins/compass/skills/compass-setup/assets/compass/README.md) を編集する。原本を変更してこのリポジトリで使うときは、セットアップを `--update` で再実行する。

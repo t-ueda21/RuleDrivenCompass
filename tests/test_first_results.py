@@ -12,8 +12,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-GATE = ROOT / ".compass/documents/scripts/check_phase_gate.py"
-PHASES = ROOT / ".compass/workflow/phase"
+FRAMEWORK = ROOT / "plugins/compass/skills/compass-setup/assets/compass"
+GATE = FRAMEWORK / "documents/scripts/check_phase_gate.py"
+PHASES = FRAMEWORK / "workflow/phase"
 PHASE = "integration-testing"
 GENERATED = ("実行結果（必須）", "初回・最終結果（必須）", "判定集計（必須）")
 

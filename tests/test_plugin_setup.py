@@ -7,11 +7,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SETUP = ROOT / "plugins/compass/skills/compass-setup/scripts/setup.py"
 PACKAGE = ROOT / "scripts/package_compass.py"
+FRAMEWORK = SETUP.parents[1] / "assets/compass"
 
 
 def common_files(directory):
@@ -112,36 +114,97 @@ class PluginSetupTests(unittest.TestCase):
         for name in ("issue-log.md", "phase-gates.sqlite3"):
             self.assertEqual((records / name).read_bytes(), b"existing project record")
 
-    def test_packaging_includes_new_guides_and_excludes_even_tracked_records(self):
-        build = self.project / "scripts/package_compass.py"
-        build.parent.mkdir()
-        shutil.copyfile(PACKAGE, build)
-        expected = {"README.md", "workflow/README.md", "guide/new-tool/example.bin", "records/README.md"}
-        for name in expected | {"records/issue-log.md", "records/phase-gates.sqlite3"}:
-            file = self.project / ".compass" / name
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_bytes(b"fixture")
-        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
-        subprocess.run(["git", "add", "-f", ".compass"], cwd=self.project, check=True)
-        subprocess.run([sys.executable, str(build)], cwd=self.project, check=True, capture_output=True)
-        payload = self.project / "plugins/compass/skills/compass-setup/assets/compass"
-        self.assertEqual(set(common_files(payload)), expected)
-        retired = Path("guide/new-tool/example.bin")
-        source = self.project / ".compass"
-        (source / retired).unlink()
-        (source / retired.parent).rmdir()
-        (source / retired.parent).write_bytes(b"replacement")
-        check = subprocess.run([sys.executable, str(build), "--check"], cwd=self.project, capture_output=True)
-        self.assertEqual(check.returncode, 1)
-        self.assertTrue((payload / retired).exists())
-        subprocess.run([sys.executable, str(build)], cwd=self.project, check=True, capture_output=True)
-        self.assertFalse((payload / retired).exists())
-        self.assertEqual((payload / retired.parent).read_bytes(), b"replacement")
-        (source / retired.parent).unlink()
-        (source / retired.parent).mkdir()
-        (source / retired).write_bytes(b"restored")
-        subprocess.run([sys.executable, str(build)], cwd=self.project, check=True, capture_output=True)
-        self.assertEqual((payload / retired).read_bytes(), b"restored")
+    def test_setup_can_report_success_with_cp932_output(self):
+        target = self.project / "備品🧭"
+        target.mkdir()
+        result = subprocess.run(
+            [sys.executable, str(SETUP), "--project", str(target)],
+            env={**os.environ, "PYTHONIOENCODING": "cp932:strict"},
+            capture_output=True, encoding="cp932",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("今回の変更", result.stdout)
+        self.assertTrue((target / ".compass/README.md").is_file())
+
+
+class PackagingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name)
+        for name in ("scripts/package_compass.py", ".gitignore", "README.md",
+                     ".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"):
+            target = self.repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
+        shutil.copytree(ROOT / "plugins", self.repo / "plugins",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        self.framework = self.repo / FRAMEWORK.relative_to(ROOT)
+
+    def package(self, *args, success=True):
+        result = subprocess.run(
+            [sys.executable, "scripts/package_compass.py", *args], cwd=self.repo,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
+        return result
+
+    def test_package_uses_canonical_assets_without_a_root_installation(self):
+        asset = self.framework / "guide/new-tool/example.bin"
+        asset.parent.mkdir()
+        asset.write_bytes(b"binary fixture")
+        member = asset.relative_to(self.repo).as_posix()
+        subprocess.run(["git", "add", "--", member], cwd=self.repo, check=True)
+        cache = self.framework / "documents/scripts/__pycache__/local.pyc"
+        cache.parent.mkdir(exist_ok=True)
+        cache.write_bytes(b"local cache")
+        self.package("--check")
+        self.package("--dist")
+        self.package("--dist", "--check")
+        archive, = (self.repo / "dist").glob("*.zip")
+        with ZipFile(archive) as z:
+            self.assertEqual(z.read(member), b"binary fixture")
+            self.assertFalse(any(name.startswith(".compass/") for name in z.namelist()))
+            self.assertNotIn(cache.relative_to(self.repo).as_posix(), z.namelist())
+        target = self.repo / "consumer"
+        target.mkdir()
+        subprocess.run([sys.executable, str(self.repo / SETUP.relative_to(ROOT)), "--project", str(target)],
+                       env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=True, capture_output=True)
+        self.assertEqual((target / ".compass" / asset.relative_to(self.framework)).read_bytes(), b"binary fixture")
+        self.assertFalse((target / ".compass" / cache.relative_to(self.framework)).exists())
+        asset.unlink()
+        asset.parent.rmdir()
+        asset.parent.write_bytes(b"replacement")
+        self.package("--dist", "--check", success=False)
+        self.package("--dist")
+        with ZipFile(archive) as z:
+            self.assertNotIn(member, z.namelist())
+            self.assertEqual(z.read(asset.parent.relative_to(self.repo).as_posix()), b"replacement")
+        self.assertFalse((self.repo / ".compass").exists())
+
+    def test_root_copy_and_its_records_never_feed_back_into_the_plugin(self):
+        original = common_files(self.framework)
+        local = self.repo / ".compass"
+        (local / "records").mkdir(parents=True)
+        (local / "README.md").write_text("Local version", encoding="utf-8")
+        (local / "records/issue-log.md").write_text("Private decision", encoding="utf-8")
+        subprocess.run(["git", "check-ignore", "-q", ".compass/README.md"], cwd=self.repo, check=True)
+        subprocess.run(["git", "add", "-f", ".compass/records/issue-log.md"], cwd=self.repo, check=True)
+        self.package()
+        self.package("--dist")
+        self.assertEqual(common_files(self.framework), original)
+        archive, = (self.repo / "dist").glob("*.zip")
+        with ZipFile(archive) as z:
+            self.assertFalse(any(name.endswith("records/issue-log.md") for name in z.namelist()))
+        self.assertEqual((local / "README.md").read_text(encoding="utf-8"), "Local version")
+
+    def test_invalid_canonical_records_are_reported_and_preserved(self):
+        record = self.framework / "records/issue-log.md"
+        record.write_bytes(b"private")
+        self.assertIn("records/issue-log.md", self.package("--check", success=False).stderr)
+        self.assertEqual(record.read_bytes(), b"private")
 
 
 if __name__ == "__main__":

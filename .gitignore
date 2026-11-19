@@ -1,5 +1,4 @@
-/.compass/records/*
-!/.compass/records/README.md
+/.compass/
 /dist/
 /plugins/compass/skills/compass-setup/assets/compass.zip
 __pycache__/

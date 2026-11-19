@@ -23,13 +23,16 @@ Rule Driven Compass（RDC）は、CodexとClaude Codeで同じ開発工程・検
 
 単体・結合・総合試験では、試験計画を固定して初回の操作から記録し、全ケースを一巡した後に修正・再試験する。試験書と完了報告には、初回と最終の件数、手順エラー・実施不能・再判定の根拠も表示する。[試験記録の手順](plugins/compass/skills/compass-setup/assets/compass/documents/test-history.md)
 
-## 配布版の作成
+## RDC本体の開発
 
-配布元リポジトリの `.compass/` で共通ファイルを管理する。新しいガイドやテンプレートも同じ構成で同梱する。案件記録の `records/` からは利用案内の `README.md` を収録する。共通ファイルの変更時は以下を実行する。
+共通ファイルの編集元は [`plugins/compass/skills/compass-setup/assets/compass/`](plugins/compass/skills/compass-setup/assets/compass/README.md)。Skillの変更やガイドの追加はここで行う。配布と自動テストは、この原本を使う。
+
+RDC自身の開発にRDCを使うときは、クローン後にリポジトリのルートで実行する。
 
 ```sh
-uv run scripts/package_compass.py
-uv run scripts/package_compass.py --check
+uv run plugins/compass/skills/compass-setup/scripts/setup.py --project .
 ```
 
-1つ目のコマンドでプラグインの `plugins/compass/skills/compass-setup/assets/compass/` に共通ファイルを同期し、2つ目で配布元との一致を確認する。配布元と同期先を同じコミットに含める。
+ルートの `.compass/` はローカルで使う導入コピーで、Git管理外。原本を編集した後や `git pull` で更新した後は、上のコマンドに `--update` を付けて手元に反映する。案件ごとの課題・試験記録は導入先の `.compass/records/` に保存する。
+
+配布内容の確認には `uv run scripts/package_compass.py --check` を使う。ZIPが必要な場合は `--dist` で作成し、`--dist --check` で照合できる。どちらもルートの `.compass/` は不要。
