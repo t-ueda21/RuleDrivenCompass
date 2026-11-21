@@ -251,9 +251,14 @@ def register(conn, root, args, gates, rules):
                 raise ValueError(
                     "旧版の試験は初回記録なし。旧作業 ID を参照する追加の試験計画を使う"
                 )
+            if gates[phase].restart_required and not gates[phase].targets:
+                raise ValueError(f"{phase} の対象 ID を start で照合してから初回計画を登録する")
             targets = {item_id(case["fields"][rules[phase].case_column]) for case in cases.values()}
-            if not set(gates[phase].targets) <= targets:
+            verified = set(gates[phase].targets)
+            if not verified <= targets:
                 raise ValueError(f"{phase} の計画に着手時の対象 ID が不足している")
+            if verified and targets - verified:
+                raise ValueError(f"{phase} の試験計画に未照合の対象 ID がある。{', '.join(sorted(targets - verified))}")
         conn.execute(
             "INSERT INTO test_plans VALUES (?,?,?)", (args.work_id, phase, encoded(definition))
         )
@@ -281,7 +286,7 @@ def current_cases(root, plan, phase, rules):
     return observed
 
 
-def begin(conn, root, args, plans, attempts, rules):
+def begin(conn, root, args, plans, attempts, rules, target_inputs, target_checks):
     phase, key = args.phase, args.case_id
     plan = plans.get(phase)
     if not plan or key not in plan["cases"]:
@@ -316,6 +321,11 @@ def begin(conn, root, args, plans, attempts, rules):
         if not command or not command[0].strip():
             raise ValueError("-- の後に実行する検査コマンドを指定する")
     operation = encoded(command) if command else required(args.operation, "操作")
+    target = item_id(entry["fields"][rules[phase].case_column])
+    if not args.blocked and target not in target_checks:
+        raise ValueError(f"{key} の対象 ID {target} を start で照合する")
+    if target_inputs:
+        files.update(target_inputs)
     data = {
         "at": now(),
         "version": required(args.version, "対象版"),
@@ -326,6 +336,8 @@ def begin(conn, root, args, plans, attempts, rules):
         "baseline": files,
         "command": command,
         "ordinal": len(past) + 1,
+        "target_inputs": sorted(target_inputs or {}),
+        "target_check": target_checks.get(target, ""),
     }
     cursor = conn.execute(
         "INSERT INTO test_attempts(work_id,phase,case_id,data) VALUES (?,?,?,?)",
@@ -489,6 +501,8 @@ def tables(phase, keys, attempts):
             conditions = " ／ ".join(
                 f"{header}={value}" for header, value in fields.items() if header != CASE
             )
+            if run.start.get("target_check"):
+                conditions += f" ／ 対象ID照合={run.start['target_check']}"
             runs.append(
                 [
                     run.name,

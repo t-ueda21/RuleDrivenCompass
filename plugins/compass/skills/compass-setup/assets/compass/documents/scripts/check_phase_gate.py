@@ -17,7 +17,11 @@ from pathlib import Path
 from markdown_it.tree import SyntaxTreeNode
 
 sys.dont_write_bytecode = True
-from check_document import SCREEN_REVIEW, TEST_OUTCOMES, cell_error, digest, inspect_document, item_id, read_sections, section_rows
+from check_document import (
+    SCREEN_REVIEW, TEST_OUTCOMES, cell_error, digest, inspect_document, item_id,
+    read_sections, release_publication, section_rows,
+)
+from target_trace import match_targets
 import test_history as journal
 
 
@@ -71,6 +75,9 @@ class Gate:
     note: str = ""
     updated: str = ""
     legacy_tests: bool = False
+    target_checks: dict[str, str] | None = None
+    release_review: str = ""
+    publication: str = ""
 
 
 @dataclass(frozen=True)
@@ -135,10 +142,10 @@ def previous_issues(
         if gate is None or gate.status != "通過":
             issues.append(f"{previous} のゲートが通過していない")
         else:
-            issues.extend(
-                f"{previous} — {problem}"
-                for problem in changed_files(root, gate.inputs, gate.documents, gate.evidence)
-            )
+            problems = changed_files(root, gate.inputs, gate.documents, gate.evidence)
+            _, target_problems = stored_target_checks(root, gates, previous)
+            problems.extend(target_problems)
+            issues.extend(f"{previous} — {problem}" for problem in problems)
     return issues
 
 
@@ -154,28 +161,50 @@ def invalidate_following(
             save_gate(conn, work_id, later, gate)
 
 
-def target_issues(
-    phase: str, mode: str, targets: list[str], root: Path, inputs: dict[str, str]
-) -> list[str]:
+def verify_targets(
+    phase: str, mode: str, targets: list[str], root: Path, sources: dict[str, str], map_name: str = "",
+) -> tuple[dict[str, str], list[str]]:
     rule = TEST_SOURCES[phase]
     heading = rule.heading
     if phase == "system-testing" and mode == "poc":
         heading = "仮説と成功条件（試作必須）"
-    known_ids = set()
-    standard_input = False
-    for name in inputs:
-        path = root / name
-        if path.suffix.lower() not in {".md", ".markdown"}:
-            continue
-        if f"## {heading}" not in path.read_text(encoding="utf-8-sig"):
-            continue
-        sections = read_sections(path)
-        if heading in sections:
-            standard_input = True
-            known_ids.update(item_id(row.get(rule.id_column, "")) for row in section_rows(sections, heading))
-    if not standard_input:
-        return []
-    return [f"入力の「{heading}」に対象 ID {key} がない" for key in targets if key not in known_ids]
+    return match_targets(root, targets, sources, heading, rule.id_column, map_name)
+
+
+def upstream_documents(gates: dict[str, Gate], phase: str) -> dict[str, str]:
+    upstream = gates.get(TEST_SOURCES[phase].phase)
+    return upstream.documents if upstream else {}
+
+
+def stored_target_checks(
+    root: Path, gates: dict[str, Gate], phase: str
+) -> tuple[dict[str, str], list[str]]:
+    gate = gates[phase]
+    if phase not in TEST_SOURCES:
+        return {}, []
+    if gate.target_checks is not None:
+        return gate.target_checks, []
+    sources = {**gate.inputs, **upstream_documents(gates, phase)}
+    try:
+        if gate.targets and sources:
+            checked, problems = verify_targets(phase, gate.mode, gate.targets, root, sources)
+            if not problems:
+                return checked, []
+        else:
+            problems = ["対象 ID または元資料の記録がない"]
+    except (OSError, ValueError) as error:
+        problems = [str(error)]
+    return {}, [f"旧記録の工程判定 {gate.status}。対象 ID を start で再照合する", *problems]
+
+
+def publication_details(gate: Gate, *, stale: bool = False) -> list[str]:
+    review = {"confirmed": "確認済み", "pending": "確認待ち"}.get(gate.release_review, "未記録")
+    decision = gate.publication or "保留"
+    if stale:
+        review, decision = "再確認待ち", "保留"
+    elif decision == "公開可" and (gate.status != "通過" or gate.release_review != "confirmed"):
+        decision = "保留"
+    return [f"工程レビュー {review}", f"公開可否 {decision}"]
 
 
 def test_issues(
@@ -270,16 +299,19 @@ def start_phase(
 
     targets = sorted(set(args.target_id))
     current = gates.get(args.phase)
-    if current and current.targets != targets:
+    if current and current.targets and current.targets != targets:
         raise ValueError("着手時に登録した対象 ID と一致しない。対象を変更する場合は新しい作業 ID を使う")
     if any(key != item_id(key) or cell_error(key, required=True) for key in targets):
         raise ValueError("--target-id には試験対象の ID を個別に指定する")
+    if args.target_map and args.phase not in TEST_SOURCES:
+        raise ValueError("--target-map は試験工程の対象 ID の照合に指定する")
 
     problems = previous_issues(root, gates, scope, args.phase)
     if problems:
         return Decision("保留", problems)
 
-    inputs = fingerprint(root, args.input_evidence)
+    inputs: dict[str, str] = {}
+    checks = None
     if args.phase in TEST_SOURCES:
         if not targets:
             raise ValueError("試験の着手前に、対象となる仕様・契約・条件の ID を指定する")
@@ -287,21 +319,42 @@ def start_phase(
         if plan:
             target_column = TEST_SOURCES[args.phase].case_column
             planned = {item_id(case["fields"][target_column]) for case in plan["cases"].values()}
-            if not set(targets) <= planned:
+            if set(targets) != planned:
                 raise ValueError("対象 ID が登録済みの初回計画と一致しない")
-        source = gates.get(TEST_SOURCES[args.phase].phase)
-        if not inputs and source is None:
-            raise ValueError("対象 ID の根拠となる既存資料を --input-evidence で指定する")
-        source_documents = source.documents if source else {}
-        problems = target_issues(args.phase, args.mode, targets, root, source_documents or inputs)
-        problems.extend(changed_files(root, source_documents, inputs))
+        source_documents = upstream_documents(gates, args.phase)
+        try:
+            inputs = fingerprint(root, args.input_evidence)
+            originals = {**inputs, **source_documents}
+            map_name = ""
+            if args.target_map:
+                mapping = fingerprint(root, [args.target_map])
+                map_name = next(iter(mapping))
+                originals.pop(map_name, None)
+                inputs.update(mapping)
+            if not originals:
+                raise ValueError("対象 ID の根拠となる上流資料を --input-evidence で指定する")
+            checks, problems = verify_targets(args.phase, args.mode, targets, root, originals, map_name)
+            problems.extend(changed_files(root, source_documents, inputs))
+        except (OSError, ValueError) as error:
+            problems = [f"対象 ID の照合待ち（{', '.join(targets)}）。{error}"]
         if problems:
+            # A rejected first request must not lock a typo as the work item's target.
+            gate = current or Gate(args.mode, scope, [], {})
+            gate.inputs, gate.target_checks = inputs, checks or {}
+            gate.status, gate.restart_required, gate.issues = "保留", True, problems
+            save_gate(conn, args.work_id, args.phase, gate)
+            invalidate_following(conn, args.work_id, gates, scope, args.phase)
             return Decision("保留", problems)
+    else:
+        inputs = fingerprint(root, args.input_evidence)
 
-    gate = Gate(args.mode, scope, targets, inputs, legacy_tests=bool(current and current.legacy_tests))
+    gate = Gate(args.mode, scope, targets, inputs, legacy_tests=bool(current and current.legacy_tests),
+                target_checks=checks)
     save_gate(conn, args.work_id, args.phase, gate)
     invalidate_following(conn, args.work_id, gates, scope, args.phase)
-    return Decision("着手可", [f"対象 ID {', '.join(targets)}"] if targets else [])
+    details = [f"対象 ID {', '.join(targets)}"] if targets else []
+    details.extend(f"{key} — {result}" for key, result in (checks or {}).items())
+    return Decision("着手可", details)
 
 
 def screen_feedback_issues(root: Path, sections: list[dict[str, list[SyntaxTreeNode]]]) -> list[str]:
@@ -355,10 +408,15 @@ def finish_phase(
                 issues.append(f"資料を読み取れない。{path} — {error}")
 
     sections = []
+    publication_decisions = []
     for name in documents:
         try:
             inspection = inspect_document(args.phase, root / name, gate.mode)
             issues.extend(f"{name} — {problem}" for problem in inspection.blocking)
+            if args.phase == "release":
+                decision, blockers = release_publication(inspection.sections)
+                publication_decisions.append(decision)
+                issues.extend(f"{name} — {problem}" for problem in blockers)
             if not inspection.blocking:
                 sections.append(inspection.sections)
         except (OSError, ValueError) as error:
@@ -372,6 +430,15 @@ def finish_phase(
         issues.extend(journal.completion_issues(root, args.phase, plan, attempts, sections))
         finals = {case: runs[-1] for (phase, case), runs in attempts.items() if phase == args.phase}
         issues.extend(test_issues(args.phase, gate.targets, sections, finals))
+        versions = {**gate.inputs, **upstream_documents(gates, args.phase)}
+        for case, run in finals.items():
+            if run.final not in TEST_OUTCOMES[:2]:
+                continue
+            recorded = run.start["baseline"]
+            # Older attempts can prove the same sources through an explicit baseline.
+            names = run.start.get("target_inputs", versions)
+            if {name: recorded.get(name) for name in names} != versions:
+                issues.append(f"{case} — 最終試行の対象資料と現在の照合版が異なる。同じケース ID で再試験する")
         if plan:
             counts = journal.count_lines(((args.phase, key) for key in plan["cases"]), attempts)
             for (phase, _), runs in attempts.items():
@@ -381,7 +448,19 @@ def finish_phase(
                     )
 
     issues.extend(previous_issues(root, gates, gate.scope, args.phase))
+    _, target_problems = stored_target_checks(root, gates, args.phase)
+    issues.extend(target_problems)
     issues.extend(changed_files(root, gate.inputs, documents, evidence))
+    if args.phase == "release":
+        gate.release_review = args.review
+        if "公開不可" in publication_decisions:
+            gate.publication = "公開不可"
+        elif publication_decisions and all(v == "公開可" for v in publication_decisions):
+            gate.publication = "公開可"
+        else:
+            gate.publication = "保留"
+        if gate.publication != "公開可" and not issues:
+            issues.append("公開可否を確認する")
     status = "保留" if issues else "通過"
     if (gate.status, gate.documents, gate.evidence) != (status, documents, evidence):
         invalidate_following(conn, args.work_id, gates, gate.scope, args.phase)
@@ -391,7 +470,8 @@ def finish_phase(
     gate.note = args.note
     gate.issues = issues
     save_gate(conn, args.work_id, args.phase, gate)
-    return Decision(status, issues + counts, gate.note)
+    details = publication_details(gate) if args.phase == "release" else []
+    return Decision(status, details + issues + counts, gate.note)
 
 
 def print_report(title: str, issues: list[str], note: str = "") -> None:
@@ -419,12 +499,19 @@ def show_status(root: Path, gates: dict[str, Gate], plans: dict, attempts: dict)
             continue
         issues = previous_issues(root, gates, scope, phase)
         issues.extend(changed_files(root, gate.inputs, gate.documents, gate.evidence))
+        checked, target_problems = stored_target_checks(root, gates, phase)
+        issues.extend(target_problems)
+        if phase == "release" and gate.status == "通過" and not gate.publication:
+            issues.append("旧記録の工程判定は通過。現在のリリース書で finish を実行し、公開可否を再確認する")
         status = "保留（再確認）" if issues else gate.status
+        details = publication_details(gate, stale=bool(issues) or gate.restart_required) if phase == "release" else []
         if phase in TEST_SOURCES and phase not in plans:
             counts = ["初回記録なし"]
-        print_report(f"{phase} {status}  {gate.updated}", gate.issues + issues + counts, gate.note)
+        print_report(f"{phase} {status}  {gate.updated}", details + gate.issues + issues + counts, gate.note)
         if gate.targets:
             print(f"  対象 ID {', '.join(gate.targets)}")
+        for key, result in checked.items():
+            print(f"  着手時の照合 {key} — {result}")
         for label, files in (
             ("入力", gate.inputs),
             ("文書", gate.documents),
@@ -467,6 +554,7 @@ def journal_action(args, root, conn, gates):
         phase = run.phase
     # A downstream dependency can prevent the very first operation from being executed.
     gate = gates.get(phase)
+    checked = {}
     if gate and gate.status == "通過":
         raise ValueError(f"{phase} の再着手を start で確認する")
     if not (starting and args.blocked):
@@ -475,10 +563,13 @@ def journal_action(args, root, conn, gates):
         problems = previous_issues(root, gates, gate.scope, phase) + changed_files(
             root, gate.inputs
         )
+        checked, target_problems = stored_target_checks(root, gates, phase)
+        problems.extend(target_problems)
         if problems:
             raise ValueError("、".join(problems))
     if starting:
-        return journal.begin(conn, root, args, plans, attempts, TEST_SOURCES)
+        target_inputs = {**gate.inputs, **upstream_documents(gates, phase)} if gate and not args.blocked else {}
+        return journal.begin(conn, root, args, plans, attempts, TEST_SOURCES, target_inputs, checked)
     return journal.rejudge(conn, root, args, run, plans, attempts, TEST_SOURCES)
 
 
@@ -496,6 +587,7 @@ def main() -> int:
     start.add_argument("--scope", required=True, help="作業範囲の工程 ID を順番にカンマ区切りで指定する")
     start.add_argument("--target-id", action="append", default=[])
     start.add_argument("--input-evidence", action="append", type=Path, default=[])
+    start.add_argument("--target-map", type=Path, help="独自書式の対象 ID と確認済み箇所を対応付けた Markdown")
     finish.add_argument("--document", action="append", type=Path, default=[])
     finish.add_argument("--evidence", action="append", type=Path, default=[])
     finish.add_argument("--review", required=True, choices=("confirmed", "pending"))

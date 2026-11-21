@@ -30,6 +30,30 @@ uv run .compass/documents/scripts/check_phase_gate.py start --work-id change-42 
 uv run .compass/documents/scripts/check_phase_gate.py start --work-id test-42 --mode production --scope integration-testing --phase integration-testing --target-id IF-04 --target-id IF-05 --input-evidence deliverables/basic-design.md
 ```
 
+### 独自書式の対象ID
+
+標準の上流資料は対応する章のID欄で照合する。独自のMarkdownやUTF-8テキストでは、段落や箇条書きの行頭にある `AC-01: 受付画面が開く。` のような宣言を照合できる。本文中の言及やコード例は根拠に使わない。着手結果と `status` に、対象ID・資料・版・照合箇所を表示する。
+
+ExcelやPDFなど、IDを自動照合できない資料では**手動照合待ち**になる。確認者は元資料を開き、シート・セル、ページ・節など、対象を特定できる箇所を確認する。次の表を案件のMarkdownに記録する。
+
+```markdown
+## 試験対象IDの照合
+
+| 対象 ID | 上流資料 | 資料の版（SHA-256） | 該当箇所 | 照合状態 | 照合者 |
+| --- | --- | --- | --- | --- | --- |
+| AC-01 | docs/顧客要件.xlsx | ここに原資料のSHA-256を記入 | 受付シート B12 | 確認待ち | 実際の確認者名または識別子 |
+```
+
+「上流資料」はプロジェクトルート基準のパス。別ドライブなどに置いた原資料は、登録した絶対パスでも指定できる。SHA-256は照合待ちの出力にある原資料の値を使う。`--input-evidence` には原資料、`--target-map` には対応表を指定する。対応表には独自書式の対象だけを記載する。標準書式のIDは元の表で確認する。
+
+```sh
+uv run .compass/documents/scripts/check_phase_gate.py start --work-id review-01 --mode production --scope system-testing --phase system-testing --target-id AC-01 --input-evidence docs/顧客要件.xlsx --target-map docs/試験対象.md
+```
+
+通過済み上流工程の文書と追加の原資料は一緒に照合できる。手動照合の場合は、原資料の版・箇所・照合者・「確認済み」を各対象IDに記録する。未照合のIDや版の不一致は保留。
+
+原資料や対応表を変更したら、変更箇所を再確認して `start` を実行する。試行ごとの資料・版・照合箇所は試験台帳に残る。手動照合は当時の照合者も `test-report` で確認できる。過去の試行の根拠が現在の版と一致しない場合は、同じケースIDで再試験する。旧版の初回履歴は保持する。
+
 ## 完了判定
 
 単体・結合・総合試験は、工程着手後、最初の操作の前に[試験の初回記録](test-history.md)を開始する。試験書の初回・最終判定と内訳は台帳と照合する。初回一巡が揃ってから修正・再試験し、証跡の読み直しは同じ実行 ID に根拠を追記する。
@@ -37,6 +61,10 @@ uv run .compass/documents/scripts/check_phase_gate.py start --work-id test-42 --
 1. [共通の記録・確認ルール](document-records.md)で文書を確認する。当該の工程テンプレートにある「必須」と、開発区分に該当する「本番必須」「試作必須」がゲートの対象となる。「補足」「該当時」も共通ルールに従って記録し、適用される完了条件に関係する場合はその結果も確認する。
 2. 工程 Skill の完了条件に照らし、記載内容、証跡の参照先、対象版、対応する ID を確認する。条件を満たす場合は `--review confirmed`、確認・対応が残る場合は `--review pending` を指定する。`--note` に判定根拠や保留理由、関連する課題 ID を記録できる。人間への確認・決定は[課題管理 Skill](../workflow/issue-tracking/SKILL.md)に従う。
 3. `finish` に確認した Markdown 文書を `--document`、根拠となる文書・コード・ログなどの確認済みファイルを `--evidence` で指定する。それぞれ複数回指定できる。同じ文書に証跡を記録している場合は、その文書を両方に指定できる。指定書式の成果物を使う場合は、テンプレートの該当欄にその成果物の対応箇所と根拠を記録した Markdown を照合に使う。
+
+リリースでは `finish` と `status` に**工程レビュー**と**公開可否**を別々に表示する。公開への引き渡しは、`finish` が終了コード0で「通過」と「公開可」を返したときに行う。`status` は照会用。明示的な「公開不可」は、レビューが確認済みでも通過しない。
+
+不合格を項目ごとに許容する条件は[リリースの確認基準](../workflow/phase/release/references/checkpoints.md)を参照する。旧記録に公開可否がない場合は、現在のリリース書で `finish` を再実行する。
 
 ```powershell
 uv run .compass/documents/scripts/check_phase_gate.py finish `

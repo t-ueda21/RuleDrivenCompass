@@ -29,7 +29,7 @@ class FirstResultTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        (self.root / "spec.md").write_text("# 受入条件 T1\n0以上を受理する。", encoding="utf-8")
+        (self.root / "spec.md").write_text("# 受入条件\n\nT1: 0以上を受理する。", encoding="utf-8")
         (self.root / "build.txt").write_text("v1", encoding="utf-8")
         (self.root / "run.log").write_text("observed original facts", encoding="utf-8")
         self.doc = self.document(PHASE, ["C1", "C2"])
@@ -175,6 +175,31 @@ class FirstResultTests(unittest.TestCase):
         self.assertIn(b"observed original facts", [p.read_bytes() for p in copies if p.is_file()])
         self.start()
         self.assertIn(f"| C1 | {a} | 判定不能 |", self.report())
+
+    def test_updated_upstream_needs_a_new_trial_for_the_current_version(self):
+        self.start()
+        doc = self.document(PHASE, ["C1"])
+        self.plan(doc)
+        first = self.begin("C1")
+        self.result(first)
+        self.document(PHASE, ["C1"], sections(self.report()), first)
+        self.finish()
+        (self.root / "spec.md").write_text("T1: 数量0を保存した後に結果を通知する。\n", encoding="utf-8")
+        self.start()
+        failure = self.finish(expected=1)[1]
+        self.assertIn("最終試行の対象資料", failure)
+        last = self.begin("C1", extra=("--reason", "変更された対象資料で確認"))
+        self.result(last)
+        self.document(PHASE, ["C1"], sections(self.report()), last)
+        self.finish()
+        self.assertIn(f"| C1 | {first} | 合格 | {last} | 合格 |", self.report())
+
+    def test_case_cannot_register_an_unverified_upstream_id(self):
+        self.start()
+        text = self.doc.read_text(encoding="utf-8")
+        self.doc.write_text(text.replace("| C2 | T1 |", "| C2 | UNVERIFIED |"), encoding="utf-8")
+        _, output = self.plan(self.doc, expected=1)
+        self.assertIn("UNVERIFIED", output)
 
     def test_gate_rejects_erased_first_row_and_false_counts(self):
         self.start()

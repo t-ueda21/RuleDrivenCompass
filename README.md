@@ -23,6 +23,8 @@ Rule Driven Compass（RDC）は、CodexとClaude Codeで同じ開発工程・検
 
 単体・結合・総合試験では、試験計画を固定して初回の操作から記録し、全ケースを一巡した後に修正・再試験する。試験書と完了報告には、初回と最終の件数、手順エラー・実施不能・再判定の根拠も表示する。[試験記録の手順](plugins/compass/skills/compass-setup/assets/compass/documents/test-history.md)
 
+独自書式の試験対象IDは、原資料の宣言または確認者が記録した対応表で照合する。リリース時は工程レビューと公開可否を表示し、公開不可・保留の場合は配布への引き渡しを止める。[工程ゲートの使い方](plugins/compass/skills/compass-setup/assets/compass/documents/phase-gates.md)
+
 ## RDC本体の開発
 
 共通ファイルの編集元は [`plugins/compass/skills/compass-setup/assets/compass/`](plugins/compass/skills/compass-setup/assets/compass/README.md)。Skillの変更やガイドの追加はここで行う。配布と自動テストは、この原本を使う。
