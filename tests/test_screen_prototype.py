@@ -57,8 +57,9 @@ class ScreenPrototypeGateTests(unittest.TestCase):
                 cells = [v.strip() or "予約日時と利用者を確認" for v in line.strip("|").split("|")]
                 if title == "要件一覧（必須）":
                     cells = ["R1", "機能", "予約内容を確認できる", "利用者", "C1"]
-                elif title == "要求の情報源（必須）" and declared:
-                    cells = ["画面試作", "予約画面 v2", "R1", "Q-001"]
+                elif title == "要求の情報源（必須）":
+                    cells = (["画面試作", "予約画面 v2", "R1", "Q-001"] if declared else
+                             ["利用者", "予約内容の確認に関する依頼", "R1", "該当なし（原依頼で確定）"])
                 elif title.startswith(("受け入れ条件", "仮説と成功条件")):
                     cells[:2] = ["C1", "R1"]
                 table.append("| " + " | ".join(cells) + " |")

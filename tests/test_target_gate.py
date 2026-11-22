@@ -31,6 +31,8 @@ class TargetGateTests(unittest.TestCase):
         self.mapping = self.project / "条件対応.md"
 
     def command(self, verb, *args, expected=0):
+        if verb == "start" and "--phase" in args and args[args.index("--phase") + 1] == PHASE:
+            args = (*args, "--no-external")
         result = subprocess.run(
             ["uv", "run", str(self.gate), verb, "--work-id", "W", *map(str, args)],
             cwd=self.project, env=self.env, text=True, encoding="utf-8", capture_output=True,
@@ -61,8 +63,8 @@ class TargetGateTests(unittest.TestCase):
         self.assertIn("保留", self.command("status"))
         plan = self.project / "誤記の計画.md"
         plan.write_text("## 試験ケース（必須）\n\n"
-                        "| ケース ID・項目名 | 要件定義の条件 ID・項目名 | 利用者・利用シナリオ | 前提・試験データ | 手順・コードの参照先 | 期待結果・合格基準 |\n"
-                        "| --- | --- | --- | --- | --- | --- |\n| T1 | AC-99 | 受付 | 記入例 | 起動 | 受付画面を表示 |\n",
+                        "| ケース ID・項目名 | 要件定義の条件 ID・項目名 | 利用者・利用シナリオ | 前提 | 手順 | 期待結果 |\n"
+                        "| --- | --- | --- | --- | --- | --- |\n| T1 | AC-99 | 受付 | - 受付担当でログイン済み | 1. 受付を開く | - 受付画面を表示 |\n",
                         encoding="utf-8")
         self.command("test-plan", "--version", "v1", "--document", plan.name, expected=1)
         self.assertIn("自動照合", self.start("AC-01", source.name))
@@ -101,9 +103,14 @@ class TargetGateTests(unittest.TestCase):
         self.original.write_text("項目,期待結果\n受付,画面を開く\n登録,記録を保存する\n", encoding="utf-8")
         doc = self.project / "試験.md"
         doc.write_text("## 試験ケース（必須）\n\n"
-                       "| ケース ID・項目名 | 要件定義の条件 ID・項目名 | 利用者・利用シナリオ | 前提・試験データ | 手順・コードの参照先 | 期待結果・合格基準 |\n"
-                       "| --- | --- | --- | --- | --- | --- |\n| T1 | AC-01 | 受付 | 記入例 | 起動 | 受付画面を表示 |\n",
+                       "| ケース ID・項目名 | 要件定義の条件 ID・項目名 | 利用者・利用シナリオ | 前提 | 手順 | 期待結果 |\n"
+                       "| --- | --- | --- | --- | --- | --- |\n| T1 | AC-01 | 受付 | - 受付担当でログイン済み | 1. 受付を開く | - 受付画面を表示 |\n",
                        encoding="utf-8")
+        (self.project / "screen.xhtml").write_text("<html><h1>受付</h1></html>", encoding="utf-8")
+        inspect_screen = ("import json,os,xml.etree.ElementTree as ET;"
+                          "title=ET.parse('screen.xhtml').findtext('h1');assert title=='受付';"
+                          "print('RDC-OBSERVATION '+json.dumps(dict(run=os.environ['RDC_RUN_ID'],"
+                          "case=os.environ['RDC_CASE_ID'],actual='画面見出し '+title)))")
         for reviewer, place, attempt in (("初回担当", "2行目", 1), ("変更担当", "3行目", 2)):
             self.map_row("確認済み", reviewer, place)
             self.start("AC-01", self.original.name, "--target-map", self.mapping.name)
@@ -111,7 +118,7 @@ class TargetGateTests(unittest.TestCase):
                 self.command("test-plan", "--version", "v1", "--document", doc.name)
             self.command("test-run", "--phase", PHASE, "--version", "v1", "--case-id", "T1",
                          *(["--reason", "上流の照合箇所を変更"] if attempt == 2 else []),
-                         "--", sys.executable, "-c", "assert 1 == 1")
+                         "--", sys.executable, "-c", inspect_screen)
         report = self.command("test-report", "--phase", PHASE)
         for run, reviewer, place in (("RUN-000001", "初回担当", "2行目"), ("RUN-000002", "変更担当", "3行目")):
             row = next(line for line in report.splitlines() if line.startswith(f"| {run} |"))

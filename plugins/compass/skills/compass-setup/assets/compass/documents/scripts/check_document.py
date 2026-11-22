@@ -1,37 +1,52 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["markdown-it-py==4.0.0"]
+# dependencies = ["markdown-it-py==4.0.0", "pillow>=10.4,<14"]
 # ///
 """Check the recorded fields of a completed RDC Markdown phase document."""
 
 import argparse
-import hashlib
 import re
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
-from html.parser import HTMLParser
 from pathlib import Path
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_block.table import escapedSplit
 from markdown_it.tree import SyntaxTreeNode
 
+import design_files as design
+from gate_snapshot import InlineHTMLText, PLACEHOLDERS, SCREEN_REVIEW, STATUS_LABELS, cell_error, digest, recorded_status
+from rdc_dates import iso_date
+
 
 PHASE_DIR = Path(__file__).resolve().parents[2] / "workflow" / "phase"
 MARKDOWN = MarkdownIt("commonmark").enable("table")
 MODE_LABELS = {"本番必須": "production", "試作必須": "poc"}
 SECTION_LABEL = re.compile(r"（(必須|本番必須|試作必須|補足)）$")
-STATUS_LABELS = (
-    "該当なし", "対象外", "未確認", "未確定", "未実施", "判定不能", "要確認", "確認待ち",
-    "保留", "未検証", "未判定", "実施不能",
-)
 TEST_OUTCOMES = ("合格", "不合格", "判定不能", "実施不能")
-STATUS = re.compile(r"(" + "|".join(STATUS_LABELS) + r")[（(](.*)[）)]", re.DOTALL)
+CASE = "ケース ID・項目名"
+CASE_SECTION = "試験ケース（必須）"
+RUN_SECTION = "実行結果（必須）"
+TEST_CONTENT = ("前提", "手順", "期待結果")
+LEGACY_CASE_CONTENT = {
+    "詳細設計の仕様 ID・項目名": ("前提・入力", "試験手順・コードの参照先", "期待する出力・副作用"),
+    "基本設計の契約 ID・項目名": ("前提・データ・呼び出し条件", "試験手順・コードの参照先", "期待する応答・状態変化"),
+    "要件定義の条件 ID・項目名": ("前提・試験データ", "手順・コードの参照先", "期待結果・合格基準"),
+}
+RUN_IDENTITY = ("実行 ID", CASE, "実施日時", "対象版・環境")
+RUN_OBSERVATIONS = ("実際の操作", "実際の結果", "判定", "ログ・証跡の参照先", "原因・修正・再判定（該当時）")
+RUN_COLUMNS = (*RUN_IDENTITY, "対応仕様・対象・照合根拠", *TEST_CONTENT, *RUN_OBSERVATIONS)
+LEGACY_RUN_COLUMNS = (*RUN_IDENTITY, "試行時の入力・手順・期待結果", *RUN_OBSERVATIONS)
 REQUIREMENT_SECTION = "要件との対応（必須）"
+REQUEST_SOURCES = "要求の情報源（必須）"
+ADOPTED_REQUIREMENTS = "要件一覧（必須）"
+SOURCE_TARGETS = "関連する要件 ID・項目名"
+PENDING_REQUEST = {"保留", "未確定", "確認待ち"}
+ISSUE_REFERENCE = re.compile(r"(?<![A-Za-z0-9_.-])Q-[0-9]{3,}(?![A-Za-z0-9_.-])")
 CONTRACT_SECTION = "要素間の契約（補足）"
 CONTRACT_COLUMN = "契約 ID・項目名（該当時）"
-SCREEN_REVIEW = "画面試作とフィードバック（補足）"
 RELEASE_FIELD = "利用可能な状態かの判定"
 RELEASE_CHECKS = "最終確認（必須）"
 RELEASE_DECISION = "リリース判定（必須）"
@@ -42,18 +57,13 @@ CHECK_PASSED = RELEASE_GO | {"合格", "成功", "適合", "ok", "pass", "passed
 FAILED_CHECK_VERDICTS = {"不合格", "失敗", "不適合", "ng", "fail", "failed"}
 CHECK_FAILED = RELEASE_NO_GO | FAILED_CHECK_VERDICTS
 EXCEPTION_FIELDS = ("残存リスク・適用条件", "受容理由", "承認者")
-PLACEHOLDERS = {
-    "", "-", "—", "―", "…", "...", "tbd", "n/a", "todo",
-    "記入", "［記入］", "仮記入", "未記入", "未定", "理由", "理由を記載",
-}
-
-
 @dataclass
 class DocumentInspection:
     sections: dict[str, list[SyntaxTreeNode]]
     section_count: int
     messages: list[str]
     blocking: list[str]
+    design_evidence: dict[Path, str]
 
 
 def node_text(node: SyntaxTreeNode) -> str:
@@ -88,10 +98,13 @@ def read_sections(path: Path, *, duplicate_errors: list[str] | None = None) -> d
                 duplicate_errors.append(message)
             current = sections.setdefault(title, [])
         elif current is not None:
-            if node.type == "table" and title in {RELEASE_CHECKS, RELEASE_DECISION, RELEASE_EXCEPTIONS}:
-                # The parser pads short rows and drops extra cells, including conflicting decisions.
+            if node.type == "table" and title in {
+                RELEASE_CHECKS, RELEASE_DECISION, RELEASE_EXCEPTIONS, CASE_SECTION, RUN_SECTION,
+                REQUEST_SOURCES, ADOPTED_REQUIREMENTS,
+            }:
+                # The parser pads short rows and drops extra cells, hiding shifted values.
                 start, end = node.map
-                node.meta["release_rows"] = [markdown_table_cells(line) for line in lines[start + 2:end]]
+                node.meta["source_rows"] = [markdown_table_cells(line) for line in lines[start + 2:end]]
             current.append(node)
     return sections
 
@@ -102,7 +115,7 @@ def table_rows(table: SyntaxTreeNode) -> list[list[str]]:
         for group in table.children
         for row in group.children
     ]
-    return [rows[0], *table.meta.get("release_rows", rows[1:])]
+    return [rows[0], *table.meta.get("source_rows", rows[1:])]
 
 
 def section_rows(
@@ -122,70 +135,68 @@ def item_id(value: str) -> str:
     return re.split(r"[\s:：]+", value.replace("`", "").strip(), maxsplit=1)[0]
 
 
-def digest(path: Path) -> str:
-    sha256 = hashlib.sha256()
-    with path.open("rb") as file:
-        for chunk in iter(lambda: file.read(1024 * 1024), b""):
-            sha256.update(chunk)
-    return sha256.hexdigest()
-
-
-def recorded_status(value: str) -> str | None:
-    match = STATUS.fullmatch(value.strip().rstrip("。"))
-    if match and match[2].strip().casefold() not in PLACEHOLDERS:
-        return match[1]
-    return None
-
-
-def cell_error(value: str, required: bool) -> str | None:
-    value = value.strip("`").strip()
-    if value.casefold() in PLACEHOLDERS:
-        return "空欄または仮記入"
-    status = recorded_status(value)
-    if status and required:
-        return f"必須欄の具体的な内容が未確定（{status}）"
-    is_status_field = any(
-        value == label or value.startswith((f"{label}（", f"{label}("))
-        for label in STATUS_LABELS
-    )
-    if not status and is_status_field:
-        return "状態に理由を記録する"
-    return None
-
-
-class InlineHTMLText(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.hidden: list[str] = []
-        self.parts: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attributes = dict(attrs)
-        hidden_style = re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b",
-                                 attributes.get("style") or "", re.I)
-        concealed = "hidden" in attributes or hidden_style or tag in {"script", "style", "template", "head", "title"}
-        if tag in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
-            if tag == "br" and not self.hidden and not concealed:
-                self.parts.append("\n")
-        elif self.hidden or concealed:
-            self.hidden.append(tag)
-
-    def handle_endtag(self, tag: str) -> None:
-        if self.hidden and self.hidden[-1] == tag:
-            self.hidden.pop()
-
-
-def visible_text(value: str) -> str:
+def visible_text(value: str, *, mask_code: bool = False) -> str:
     """Read inline Markdown labels and code, preserving case and visible line breaks."""
     html = InlineHTMLText()
     for token in MARKDOWN.parseInline(value)[0].children or []:
         if token.type == "html_inline":
             html.feed(token.content)
         elif not html.hidden and token.type in {"text", "code_inline"}:
-            html.parts.append(token.content)
+            html.parts.append("…" if mask_code and token.type == "code_inline" else token.content)
         elif not html.hidden and token.type in {"hardbreak", "softbreak"}:
             html.parts.append("\n")
     return "".join(html.parts)
+
+
+def trial_list_error(header: str, value: str) -> str | None:
+    """Check each visible line. A number inside a literal input is not another operation."""
+    lines = visible_text(value).split("\n")
+    layout = visible_text(value, mask_code=True).split("\n") if "`" in value else lines
+    ordered = header == "手順"
+    for number, (line, structure) in enumerate(zip(lines, layout), 1):
+        marker = rf"{number}\.[ \t]+" if ordered else r"(?:[-*+][ \t]+|[・•][ \t]*)"
+        match = re.match(marker, structure.strip())
+        if not match:
+            if ordered:
+                return f"手順の{number}行目を「{number}. 操作」で記録する"
+            return f"{number}行目を箇条書きで記録する"
+        item = line.strip()[match.end():]
+        extra_marker = r"(?<!\S)[0-9]+\.[ \t]+\S" if ordered else r"(?<!\S)[-+*•][ \t]+\S"
+        if re.search(extra_marker, structure.strip()[match.end():]):
+            return "各項目を <br> で改行し、1行に1件を記録する"
+        error = cell_error(item, required=True)
+        if error:
+            return f"{number}行目 — {error}"
+    return None
+
+
+def legacy_test_headers(headers: list[str]) -> tuple[str, ...]:
+    if tuple(headers) == RUN_COLUMNS:
+        return LEGACY_RUN_COLUMNS
+    if headers[:2] == ["不具合 ID", "ケース・発見 RUN"]:
+        return ("ケース・実行 ID", "期待結果との差異", "影響・再現条件", "処置・再試験方針", "課題 ID・証跡（該当時）")
+    if len(headers) == 6 and headers[0] == CASE and tuple(headers[3:]) == TEST_CONTENT:
+        legacy = LEGACY_CASE_CONTENT.get(headers[1])
+        if legacy:
+            return (*headers[:3], *legacy)
+    return ()
+
+
+def issue_references(phase: str, documents: list[dict[str, list[SyntaxTreeNode]]]) -> set[str]:
+    """Read explicit handoffs only in the phase's unresolved-items table."""
+    fields = {
+        "investigation": ("未確認事項（補足）", "次の確認・課題 ID（該当時）"),
+        "requirements-definition": ("未確定事項と依存関係（補足）", "課題 ID・参照先"),
+    }
+    if phase not in fields:
+        return set()
+    section, column = fields[phase]
+    tickets = set()
+    for document in documents:
+        for row in section_rows(document, section, all_tables=True):
+            label = visible_text(row.get(column, ""))
+            tickets.update(ISSUE_REFERENCE.findall(label))
+    return tickets
 
 
 def release_text(value: str) -> str:
@@ -301,13 +312,20 @@ def check_table(
 ) -> list[str]:
     headers = template[0]
     fixed_labels = [row[0] for row in template[1:] if row[0]]
-    if not rows or rows[0] != headers:
+    if not rows:
         return ["テンプレートの列見出しを使う"]
+    if rows[0] != headers:
+        if not rows[0] or tuple(rows[0]) != legacy_test_headers(headers):
+            return ["テンプレートの列見出しを使う"]
+        headers = rows[0]
 
     data = rows[1:]
+    if SOURCE_TARGETS in headers or "採用理由・要求元" in headers:
+        data = [[visible_text(value).strip() for value in row] for row in data]
     if RELEASE_FIELD in fixed_labels:
         data = [[visible_text(row[0]).strip(), *row[1:]] if row else [] for row in data]
     reason_column = headers.index("理由") if "理由" in headers else None
+    content_fields = TEST_CONTENT if CASE in headers and all(name in headers for name in TEST_CONTENT) else ()
     errors = []
     if fixed_labels:
         labels = [row[0] for row in data if any(row)]
@@ -338,6 +356,12 @@ def check_table(
                 conditional = conditional or label.endswith("（該当時）")
             if required_only and conditional:
                 continue
+            # An individual request can have an agreed exclusion or a tracked decision.
+            if header == SOURCE_TARGETS and recorded_status(value) in PENDING_REQUEST | {"対象外"}:
+                continue
+            if (not value and header in {"図の参照先（該当時）", "DB設計付表（該当時）"} and "適用判断" in headers
+                    and row[headers.index("適用判断")] == "不要"):
+                continue
             verdict_column = (headers[0] == "実行 ID" and header == "判定") or (
                 "初回判定" in headers and header in {"初回判定", "最終判定"}
             )
@@ -357,7 +381,7 @@ def check_table(
                 continue
             if header == "状況" and value in STATUS_LABELS and reason_column is not None:
                 value = f"{value}（{row[reason_column]}）"
-            error = cell_error(value, required and not conditional)
+            error = trial_list_error(header, value) if header in content_fields else cell_error(value, required and not conditional)
             if error:
                 errors.append(f"{label}／{header} — {error}")
     return errors
@@ -448,10 +472,131 @@ def document_templates() -> dict[str, Path]:
     }
 
 
+def original_requests(sections: dict[str, list[SyntaxTreeNode]]) -> Iterator[tuple[str, str, str | None, str]]:
+    for row in section_rows(sections, REQUEST_SOURCES):
+        source = visible_text(row.get("要求元・資料", "")).strip()
+        location = visible_text(row.get("対象の版・参照先", "")).strip()
+        target = visible_text(row.get(SOURCE_TARGETS, "")).strip()
+        decision = visible_text(row.get("確認事項・課題 ID（該当時）", "")).strip()
+        yield f"{REQUEST_SOURCES} — {source}／{location}", target, recorded_status(target), decision
+
+
+def check_requirement_decisions(
+    sections: dict[str, list[SyntaxTreeNode]], ledger: dict[str, dict]
+) -> tuple[set[str], list[str]]:
+    exclusions = set()
+    errors = []
+    decided = {"対応待ち", "完了"}
+    for source, _, status, decision in original_requests(sections):
+        tickets = set(ISSUE_REFERENCE.findall(decision))
+        if not tickets:
+            continue
+        if status in PENDING_REQUEST and all(ledger.get(key, {}).get("状態") in decided for key in tickets):
+            errors.append(f"{source} — {'、'.join(sorted(tickets))} は決定済み。採否を要件または対象外の記録に反映する")
+        if status != "対象外":
+            continue
+        # A cited original or meeting record can establish agreement independently of the ledger.
+        other_reference = re.sub(
+            r"課題(?:管理表|台帳|\s*ID)?|の?(?:決定|回答|合意)(?:記録|内容|履歴)?|を?参照(?:先)?",
+            "", ISSUE_REFERENCE.sub("", decision),
+        )
+        if any(character.isalnum() for character in other_reference):
+            continue
+        exclusions.update(tickets)
+        for key in sorted(tickets):
+            row = ledger.get(key, {})
+            fields = ["回答・決定内容", "判断根拠・参照先"]
+            if row.get("判断区分") == "顧客判断":
+                fields.append("確認先")
+            try:
+                iso_date(row.get("回答・決定日", ""))
+                if row.get("状態") in decided and all(concrete_release_field(row.get(field, "")) for field in fields):
+                    continue
+            except ValueError:
+                pass
+            errors.append(f"{source} — 対象外の根拠 {key} の決定・回答元・日付・根拠を課題管理表で確認する")
+    return exclusions, errors
+
+
+def source_requirement_targets(target: str, aliases: dict[str, set[str]], declared: set[str]) -> Iterator[str]:
+    # Resolve exact names before splitting because names can contain punctuation and spaces.
+    references = [target]
+    for separator in (r"\n", r"[、,，;；]", r"[・/／]"):
+        references = [
+            piece.strip() for reference in references
+            for piece in ([reference] if reference in aliases else re.split(separator, reference))
+        ]
+    for reference in filter(None, references):
+        caption = re.match(r"([A-Za-z][A-Za-z0-9_.-]*)[\s:：]+(.+)", reference)
+        if reference in aliases or not caption or caption[1] not in declared:
+            yield reference
+            continue
+        # A legacy "ID description" still identifies the item when its caption changed.
+        yield caption[1]
+        for token in re.findall(r"[A-Za-z][A-Za-z0-9_.-]*", caption[2]):
+            if token in declared or re.fullmatch(r"[A-Z][A-Za-z0-9_.-]*[0-9][A-Za-z0-9_.-]*", token):
+                yield token
+
+
+def check_requirement_sources(sections: dict[str, list[SyntaxTreeNode]]) -> list[str]:
+    """Trace declared original items in both directions; reviewers compare their actual meaning."""
+    errors = []
+    declared = set()
+    aliases: dict[str, set[str]] = defaultdict(set)
+    for row in section_rows(sections, ADOPTED_REQUIREMENTS):
+        label = visible_text(row.get("要件 ID・項目名", "")).strip()
+        if not label:
+            continue
+        # A named item may contain spaces. Shorten ID-prefixed labels, e.g. "R-12 予約取消".
+        key = label
+        names = {label}
+        parts = re.split(r"[\s:：]+", label, maxsplit=1)
+        if len(parts) == 2 and re.fullmatch(r"[A-Za-z0-9_.-]+", parts[0]):
+            identifier, title = parts
+            if re.search(r"[0-9_.-]", identifier) or label[len(identifier):].lstrip().startswith((":", "：")):
+                key = identifier
+                names.update((key, title))
+            elif identifier.isupper():
+                # "API 取消受付" and "API 取消通知" can be distinct item names.
+                names.add(identifier)
+        if key in declared:
+            errors.append(f"{ADOPTED_REQUIREMENTS} — 要件 ID・項目名 {key} が重複している")
+        declared.add(key)
+        for name in names:
+            aliases[name].add(key)
+
+    linked = set()
+    handoffs = issue_references("requirements-definition", [sections])
+    for prefix, target, status, decision in original_requests(sections):
+        if status == "対象外":
+            if not concrete_release_field(decision) or decision in {"未合意", "合意待ち"}:
+                errors.append(f"{prefix} — 対象外の合意を確認できる決定・原資料の参照先を記録する")
+            continue
+        if status in PENDING_REQUEST:
+            tickets = set(ISSUE_REFERENCE.findall(decision))
+            if not tickets or tickets - handoffs:
+                missing = "、".join(sorted(tickets - handoffs)) or "課題 ID"
+                errors.append(f"{prefix} — {missing} を確認事項欄と「未確定事項と依存関係」の課題欄に対応付ける")
+            continue
+        references = list(source_requirement_targets(target, aliases, declared))
+        if target and not references:
+            errors.append(f"{prefix} — 対応する要件 ID・項目名を記録する")
+        for reference in references:
+            matches = aliases.get(reference, set())
+            if len(matches) == 1:
+                linked.update(matches)
+            else:
+                errors.append(f"{prefix} — 要件一覧で「{reference}」に対応する要件を一意に特定できない")
+
+    for key in sorted(declared - linked):
+        errors.append(f"{ADOPTED_REQUIREMENTS} — {key} に対応する原要求・制約が「要求の情報源」にない")
+    return errors
+
+
 def check_screen_review(
     expected: list[list[str]], sections: dict[str, list[SyntaxTreeNode]], mode: str | None
 ) -> list[str]:
-    sources = section_rows(sections, "要求の情報源（必須）")
+    sources = section_rows(sections, REQUEST_SOURCES)
     declared = any(item_id(row.get("要求元・資料", "")) == "画面試作" for row in sources)
     if SCREEN_REVIEW not in sections:
         # Existing requirements documents without a screen prototype keep their original format.
@@ -475,7 +620,7 @@ def check_screen_review(
         return errors + structure_errors
     if not declared:
         errors.append("提示した版を「要求の情報源」に「画面試作」として記録する")
-    requirements = {item_id(row.get("要件 ID・項目名", "")) for row in section_rows(sections, "要件一覧（必須）")}
+    requirements = {item_id(row.get("要件 ID・項目名", "")) for row in section_rows(sections, ADOPTED_REQUIREMENTS)}
     condition_section, target = "受け入れ条件（本番必須）", "要件 ID・項目名"
     if mode == "poc":
         condition_section, target = "仮説と成功条件（試作必須）", "要件・確認対象"
@@ -490,6 +635,82 @@ def check_screen_review(
             if requirement not in requirements or (requirement, condition) not in condition_pairs:
                 errors.append(f"{row['画面・操作']} — 採用した要件 {requirement} と判定条件 {condition} の対応を確認する")
     return errors
+
+
+def check_design_artifacts(phase: str, source: Path, sections) -> tuple[list[str], dict[Path, str]]:
+    problems: list[str] = []
+    files: dict[Path, str] = {}
+
+    def figure(owner, value, kind):
+        try:
+            for ref in design.destinations(value):
+                if not ref:
+                    raise ValueError(f"{kind}が必要。図の参照先を記録する。")
+                asset = design.read_figure(owner, ref, kind)
+                files[asset.path] = asset.digest
+        except (OSError, ValueError) as exc:
+            problems.append(str(exc))
+
+    def applies(row):
+        decision = visible_text(row.get("適用判断", "")).strip()
+        if decision not in {"必要", "不要"}:
+            problems.append("設計図・DB設計の適用判断には「必要」または「不要」と理由を記録する")
+        return decision == "必要"
+
+    if phase == "basic-design":
+        for row in section_rows(sections, design.BASIC):
+            if applies(row):
+                figure(source, row.get("図の参照先（該当時）", ""), row.get("図の種類", ""))
+    if phase != "detailed-design":
+        return problems, files
+
+    specs = {item_id(visible_text(r.get("仕様 ID・項目名", "")))
+             for r in section_rows(sections, "部品仕様（必須）")}
+    links = set()
+    for row in section_rows(sections, design.FUNCTIONS):
+        feature = item_id(visible_text(row.get("機能 ID・項目名", "")))
+        spec = item_id(visible_text(row.get("部品仕様 ID", "")))
+        if spec not in specs or (feature, spec) in links:
+            problems.append(f"{feature} — 部品仕様 {spec} の参照または重複を確認する")
+        links.add((feature, spec))
+        figure(source, row.get("シーケンス図", ""), design.SEQUENCE)
+    for missing in sorted(specs - {spec for _, spec in links}):
+        problems.append(f"{missing} — 機能別の実装仕様とシーケンス図がない")
+    scope = next((r.get("内容", "") for r in section_rows(sections, "設計対象と参照資料（必須）")
+                  if r.get("記録項目") == "対象機能 ID"), "")
+    declared = {token for token in re.split(r"[\s,、，]+", visible_text(scope).strip()) if token}
+    mapped = {feature for feature, _ in links}
+    for missing in sorted(declared - mapped):
+        problems.append(f"対象機能 {missing} の実装仕様・シーケンス図がない")
+    for extra in sorted(mapped - declared):
+        problems.append(f"機能 {extra} が対象機能 ID に含まれていない")
+
+    rows = section_rows(sections, design.DATABASE)
+    if len(rows) != 1:
+        problems.append("DB設計の適用判断を1行で記録する")
+    elif applies(rows[0]):
+        try:
+            appendix = design.annex_from_row(source, rows[0])
+            files[appendix] = digest(appendix)
+            annex = read_sections(appendix)
+            for title, nodes in read_sections(design.DB_TEMPLATE).items():
+                template = next(table_rows(n) for n in nodes if n.type == "table")
+                if title not in annex:
+                    problems.append(f"DB設計付表／{title} がない")
+                else:
+                    problems.extend(f"DB設計付表／{title} — {error}"
+                                    for error in check_section(template, annex[title], "必須", None))
+            for row in section_rows(annex, "データモデル（必須）"):
+                figure(appendix, row.get("データモデル図", ""), "データモデル図")
+            feature_ids = {feature for feature, _ in links}
+            for title in ("アクセスと索引（必須）", "更新・排他（必須）"):
+                for row in section_rows(annex, title):
+                    feature = item_id(visible_text(row.get("機能 ID", "")))
+                    if feature not in feature_ids:
+                        problems.append(f"DB設計付表／{title} — 機能別の実装仕様に {feature} がない")
+        except (OSError, ValueError) as exc:
+            problems.append(f"DB設計付表 — {exc}")
+    return problems, files
 
 
 def inspect_document(phase: str, document: Path, mode: str | None) -> DocumentInspection:
@@ -532,11 +753,27 @@ def inspect_document(phase: str, document: Path, mode: str | None) -> DocumentIn
                 f"{title} — {error}"
                 for error in check_section(rows, actual[title], category, mode, required_only=True)
             )
+    if CASE_SECTION in expected:
+        cases = section_rows(actual, CASE_SECTION)
+        runs = section_rows(actual, RUN_SECTION)
+        if cases and "前提" in cases[0] and runs and tuple(runs[0]) == LEGACY_RUN_COLUMNS:
+            message = f"{RUN_SECTION} — 試験ケースと同じ「前提」「手順」「期待結果」の3列を使う"
+            messages.append(message)
+            blocking.append(message)
+    design_evidence = {}
+    if phase == "requirements-definition":
+        errors = check_requirement_sources(actual)
+        messages.extend(errors)
+        blocking.extend(errors)
+    if phase in {"basic-design", "detailed-design"}:
+        errors, design_evidence = check_design_artifacts(phase, document, actual)
+        messages.extend(errors)
+        blocking.extend(errors)
     if phase == "basic-design":
         errors = check_basic_design_contracts(actual)
         messages.extend(errors)
         blocking.extend(errors)
-    return DocumentInspection(actual, len(expected), messages, blocking)
+    return DocumentInspection(actual, len(expected), messages, blocking, design_evidence)
 
 
 def main() -> int:

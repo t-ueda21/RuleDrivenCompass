@@ -16,3 +16,5 @@ description: Use when the user asks to install, initialize, or update Rule Drive
    Python 3.10以上が利用できる環境では、同じスクリプトをPythonで直接実行できる。既存の共通ファイルに差分がある場合は、表示されたファイルと内容を確認する。RDCの配布版への更新を依頼された場合は `--update` を指定する。
 
 2. 導入先の `.compass/README.md` と `AGENTS.md` のRDC参照を確認し、配置先と結果を報告する。通常作業では、導入先の `.compass/README.md` が指定するワークフローに従う。
+
+Codexの終了時検査を使う場合は、プラグインの `Stop` フックをCodexのフック設定で確認し、利用者が信頼した定義を有効にする。更新で定義が変わったときは再確認する。表示前に検査済みの回答を受け取る場合は、導入先の `.compass/workflow/scripts/run_codex.py` を使う。セットアップは案件台帳を作成・置換しない。既存台帳は初回の更新時に引き継ぐ。

@@ -1,0 +1,19 @@
+sequenceDiagram
+    participant API as 予約API
+    participant Service as 予約サービス
+    participant Store as 予約ストア
+    participant DB as 予約DB
+    API->>Service: reserve(equipment_id, slot_id)
+    Service->>Store: insert_active(備品ID, 枠ID)
+    Store->>DB: INSERT bookings
+    alt 登録成功
+        DB-->>Store: 予約ID
+        Store->>DB: COMMIT
+        Store-->>Service: 予約ID
+        Service-->>API: 予約IDを返し201で応答
+    else 同一枠の競合
+        DB-->>Store: 一意制約違反
+        Store->>DB: ROLLBACK
+        Store-->>Service: SlotAlreadyReserved
+        Service-->>API: SlotAlreadyReservedを409に変換
+    end

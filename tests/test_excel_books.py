@@ -1,5 +1,6 @@
 """Exercise the published Excel exporter from an initialized consumer project."""
 
+import json
 import os
 import subprocess
 import sys
@@ -48,6 +49,159 @@ class ExcelBooksTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def issue(self, action, ticket, fields=None, *options):
+        data = self.root.parent / "issue-fields.json"
+        data.write_text(json.dumps(fields or {}, ensure_ascii=False), encoding="utf-8")
+        cli = self.exporter.with_name("issue_log.py")
+        command = [sys.executable, str(cli), action, "--project", str(self.root),
+                   "--id", ticket, "--actor", "内部メモ用の担当者", "--fields", str(data), *options]
+        run = subprocess.run(command, capture_output=True, encoding="utf-8", env=self.env)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_customer_projection_of_legacy_rows_is_private_by_default(self):
+        log = self.root / ".compass/records/issue-log.md"
+        log.write_text(
+            "# 課題管理表\n\n> 社内限定の表紙\n\n## 変更履歴\n\n社内限定の履歴\n\n"
+            "## 課題一覧\n\n| 課題 ID | 発生フェーズ | 確認事項 | 回答・決定内容 | 反映先 | 状態 |\n"
+            "|---|---|---|---|---|---|\n| Q-090 | 調査 | 社内限定の質問 | 社内限定の回答 | D-00 | 完了 |\n"
+            "\n## 自由記述\n\n社内限定の別章\n", encoding="utf-8")
+        self.export("--audience", "customer", log)
+        output = self.books / "顧客確認事項一覧.xlsx"
+        names, text = workbook_contents(output)
+        self.assertEqual(names, ["タイトル", "変更履歴", "確認待ち", "決定履歴"])
+        self.assertNotIn("Q-090", text)
+        self.assertNotIn("社内限定", text)
+        self.export(log)
+        self.assertIn("社内限定の回答", workbook_contents(self.books / "課題管理表.xlsx")[1])
+
+    def test_customer_export_follows_decision_and_reflection_without_disclosing_internal_cells(self):
+        log = self.root / ".compass/records/issue-log.md"
+        fields = {"作業 ID": "cancel", "発生フェーズ": "調査", "判断区分": "顧客判断",
+                  "決定責任者": "予約業務責任者", "判定工程": "requirements-definition",
+                  "判定時点": "完了前", "共有範囲": "顧客共有", "確認事項": "社内限定の質問原文",
+                  "顧客向け確認事項": "取消期限を24時間前または開始直前から選択してください。",
+                  "顧客向け回答期限": "要件定義レビューまで"}
+        self.issue("register", "Q-021", fields)
+        self.issue("ask", "Q-021", {"確認先": "予約業務責任者"})
+        self.issue("register", "Q-022", {**fields, "作業 ID": "storage", "共有範囲": "内部限定",
+                                        "判断区分": "開発判断", "決定責任者": "開発側",
+                                        "顧客向け確認事項": "", "顧客向け回答期限": ""})
+        book = self.books / "顧客確認事項一覧.xlsx"
+        self.export("--audience", "customer", log)
+        names, text = workbook_contents(book)
+        self.assertIn(fields["顧客向け確認事項"], text)
+        self.assertNotIn("Q-022", text)
+        self.issue("defer", "Q-021", {"確認先": "予約業務責任者", "判断根拠・参照先": "内部メモ用の会議記録",
+                                     "次の確認・対応予定（補足）": "翌営業日に確認"}, "--reason", "準備時間を調査中")
+        self.export("--audience", "customer", log)
+        _, on_hold = workbook_contents(book)
+        self.assertEqual(on_hold.count("確認依頼"), 1)
+        self.assertIn(fields["顧客向け確認事項"], on_hold)
+        self.issue("decide", "Q-021", {"回答・決定内容": "社内限定の顧客回答記録",
+                                      "判断根拠・参照先": "社内限定の根拠",
+                                      "顧客向け決定内容": "受取開始の24時間前まで。期限ちょうどを含む。"})
+        self.export("--audience", "customer", log)
+        def sheet(label):
+            with ZipFile(book) as archive:
+                data = archive.read(f"xl/worksheets/sheet{names.index(label)+1}.xml")
+            return "".join(ElementTree.fromstring(data).itertext())
+        self.assertNotIn("Q-021", sheet("確認待ち"))
+        self.assertIn("期限ちょうどを含む", sheet("決定履歴"))
+        self.issue("reflect", "Q-021", {"反映先": "R-12、AC-12", "反映確認・証跡": "社内限定の照合",
+                                       "顧客向け反映先": "R-12"}, "--evidence", str(self.report))
+        self.export("--audience", "customer", log)
+        self.assertEqual(sheet("決定履歴").count("Q-021"), 1)
+        self.assertIn("R-12", sheet("決定履歴"))
+        with ZipFile(book) as archive:
+            xml = "".join("".join(ElementTree.fromstring(archive.read(path)).itertext())
+                          for path in archive.namelist() if path.endswith((".xml", ".rels")))
+        for private in ("社内限定", "内部メモ用の担当者", "Q-022", "AC-12", ".compass/records"):
+            self.assertNotIn(private, xml)
+        self.issue("update", "Q-021", {"顧客向け決定内容": "予約開始の24時間前を含む。"},
+                   "--reason", "顧客向けの表記を訂正")
+        self.export("--audience", "customer", log)
+        self.assertIn("予約開始の24時間前を含む。", sheet("決定履歴"))
+        self.assertNotIn("期限ちょうどを含む", sheet("決定履歴"))
+        self.issue("update", "Q-021", {"共有範囲": "内部限定"}, "--reason", "顧客向け共有を解除")
+        self.export("--audience", "customer", log)
+        self.assertNotIn("Q-021", workbook_contents(book)[1])
+        self.issue("update", "Q-021", {"共有範囲": "顧客共有", "顧客向け決定内容": "再承認した通知文"},
+                   "--reason", "今回確認した通知文だけを再公開")
+        self.export("--audience", "customer", log)
+        public_text = workbook_contents(book)[1]
+        self.assertIn("再承認した通知文", public_text)
+        self.assertNotIn("24時間前", public_text)
+        self.assertNotIn("R-12", public_text)
+
+    def test_internal_owner_can_publish_an_approved_customer_notice(self):
+        log = self.root / ".compass/records/issue-log.md"
+        self.issue("register", "Q-055", {"作業 ID": "maintenance", "発生フェーズ": "調査", "判断区分": "開発判断",
+                   "決定責任者": "開発責任者", "判定工程": "basic-design", "判定時点": "完了前",
+                   "確認事項": "社内限定の更新方式", "共有範囲": "顧客共有"})
+        self.issue("decide", "Q-055", {"回答・決定内容": "社内限定の機器交換",
+                                      "判断根拠・参照先": "社内限定の保守計画", "顧客向け決定内容": "早朝に15分間停止"})
+        self.export("--audience", "customer", log)
+        _, text = workbook_contents(self.books / "顧客確認事項一覧.xlsx")
+        self.assertIn("早朝に15分間停止", text)
+        self.assertNotIn("社内限定", text)
+        self.assertNotIn("確認依頼", text)
+
+    def test_customer_mode_rejects_unrelated_documents_and_templates(self):
+        self.export("--audience", "customer", self.report, expected=2)
+        self.export("--audience", "customer", "--templates", expected=2)
+        self.export(self.report, "-o", "顧客確認事項一覧.xlsx", expected=2)
+        self.assertFalse(self.books.exists())
+
+    def test_explicit_publication_of_a_legacy_decision_preserves_its_original_date(self):
+        log = self.root / ".compass/records/issue-log.md"
+        log.write_text(
+            "# 課題管理表\n\n## 課題一覧\n\n"
+            "| 課題 ID | 発生フェーズ | 状態 | 確認事項 | 確認先 | 確認日 | 回答・決定日 | 回答・決定内容 | "
+            "判断根拠・参照先 | 反映先 | 反映確認・証跡 | 影響する項目・範囲（補足） | 次の確認・対応予定（補足） |\n"
+            + "|" + "---|" * 13 + "\n"
+            "| Q-090 | 基本設計 | 完了 | 保守時間 | 社内会議 | 2026-10-01 | 2026-10-02 | 社内限定の記録 | "
+            "会議録 | D-10 | 設計レビュー | 運用 | 完了 |\n", encoding="utf-8")
+        self.issue("update", "Q-090", {"共有範囲": "顧客共有", "顧客向け決定内容": "保守は午前8時まで。",
+                                      "顧客向け反映先": "運用案内"}, "--reason", "通知文を確認")
+        self.export("--audience", "customer", log)
+        text = workbook_contents(self.books / "顧客確認事項一覧.xlsx")[1]
+        self.assertIn("2026/10/02", text)
+        self.assertIn("保守は午前8時まで。", text)
+        self.assertNotIn("社内限定", text)
+
+    def test_customer_export_serializes_snapshot_and_publication_with_ledger_writers(self):
+        # An older export must not replace a newer workbook after permission was revoked.
+        inspection = """
+import sqlite3, sys
+from contextlib import closing
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import export_excel
+log = Path('.compass/records/issue-log.md').resolve()
+observed = []
+def locked_at(name, operation):
+    def checked(*args):
+        with closing(sqlite3.connect(log.with_suffix('.lock'), timeout=0)) as outsider:
+            try:
+                outsider.execute('BEGIN IMMEDIATE')
+            except sqlite3.OperationalError as error:
+                assert 'locked' in str(error).lower(), error
+            else:
+                raise AssertionError('ledger writer could interleave at ' + name)
+        observed.append(name)
+        return operation(*args)
+    return checked
+export_excel.read_ledger = locked_at('read', export_excel.read_ledger)
+export_excel.save_workbook = locked_at('publish', export_excel.save_workbook)
+sys.argv = ['export_excel.py', '--audience', 'customer', str(log)]
+export_excel.main()
+assert observed == ['read', 'publish'], observed
+"""
+        run = subprocess.run(["uv", "run", "--with", "markdown-it-py==4.0.0", "--with", "openpyxl==3.1.5",
+                              "python", "-B", "-c", inspection, str(self.exporter)],
+                             cwd=self.root, env=self.env, capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_first_export_creates_books_and_reexport_updates_the_same_workbook(self):
         self.assertFalse(self.books.exists())
@@ -133,8 +287,14 @@ class ExcelBooksTests(unittest.TestCase):
         template = self.books / "テンプレート_結合試験書.xlsx"
         self.assertIn("実測値1234", workbook_contents(output)[1])
         self.assertNotIn("実測値1234", workbook_contents(template)[1])
-        self.assertEqual(len(list(self.books.glob("テンプレート_*.xlsx"))), 10)
-        self.assertEqual(len(list(self.books.iterdir())), 11)
+        for phase in ("単体試験", "結合試験", "総合試験"):
+            name = f"テンプレート_{phase}不具合管理表.xlsx"
+            sheets, body = workbook_contents(self.books / name)
+            self.assertEqual(sheets, ["タイトル", "変更履歴", "不具合一覧", "観測・再試験", "処置履歴"])
+            self.assertIn(phase + "不具合管理表", body)
+            self.assertNotIn("（UTC）", body)
+        self.assertEqual(len(list(self.books.glob("テンプレート_*.xlsx"))), 13)
+        self.assertEqual(len(list(self.books.iterdir())), 14)
         original = output.read_bytes()
         self.export("--templates", "-o", "books")
         source = self.root / ".compass/workflow/phase/integration-testing/references/template.md"
@@ -145,6 +305,49 @@ class ExcelBooksTests(unittest.TestCase):
         self.assertFalse((self.books / "個別.xlsx").exists())
         self.export(self.report, "-o", template, expected=2)
         self.assertNotIn("実測値1234", workbook_contents(template)[1])
+
+    def test_defect_export_creates_three_independent_books_even_without_observations(self):
+        self.export("--defects")
+        names = {phase + "不具合管理表.xlsx" for phase in ("単体試験", "結合試験", "総合試験")}
+        self.assertEqual({p.name for p in self.books.iterdir()}, names)
+        self.export(".compass/records/defect-log.md")
+        self.assertEqual({p.name for p in self.books.iterdir()}, names)
+        self.export("--defects", "--audience", "customer", expected=2)
+        self.export("--defects", "-o", "全体.xlsx", expected=2)
+        self.assertEqual({p.name for p in self.books.iterdir()}, names)
+        direct = self.root / ".compass/documents/templates/unit-testing-defect-log.md"
+        self.export(direct)
+        self.assertTrue((self.books / "テンプレート_単体試験不具合管理表.xlsx").is_file())
+
+    def test_customer_deadline_with_offset_and_prose_uses_the_same_japanese_time(self):
+        log = self.root / ".compass/records/issue-log.md"
+        self.issue("register", "Q-017", {"作業 ID": "deadline", "発生フェーズ": "調査", "判断区分": "顧客判断",
+                   "決定責任者": "予約業務責任者", "判定工程": "requirements-definition", "判定時点": "完了前",
+                   "共有範囲": "顧客共有", "確認事項": "予約締切の決定",
+                   "顧客向け確認事項": "予約締切を選択してください。", "顧客向け回答期限": "2026-11-22T16:02:58.999Zまでに"})
+        self.issue("ask", "Q-017", {"確認先": "予約業務責任者"})
+        self.export("--audience", "customer", log)
+        _, content = workbook_contents(self.books / "顧客確認事項一覧.xlsx")
+        self.assertIn("2026/11/23 01:02までに", content)
+        self.assertNotIn("16:02:58.999", content)
+        self.assertNotIn("rdc-date", content)
+
+    def test_non_test_books_format_date_fields_only_and_respect_original_precision(self):
+        report = self.docs / "release.md"
+        report.write_text(
+            "# リリース書\n\n## 文書管理\n\n| 記録項目 | 内容 |\n|---|---|\n"
+            "| 文書版または更新日 | v3 / 2026-11-22 |\n\n## 変更履歴\n\n"
+            "| 版・日付 | 変更内容 |\n|---|---|\n| v3 / 2026-11-22 | 更新 |\n\n"
+            "## 配布・配備の実績\n\n| 実施日時・結果 | 操作例 | 記録日時（UTC） |\n|---|---|---|\n"
+            "| 2026-11-21T15:04:58.123456Z 配備成功 | 入力値 2026-11-21T15:04:58.123456Z | 2026-11-21 15:08:59 |\n",
+            encoding="utf-8")
+        self.export(report)
+        text = workbook_contents(self.books / "リリース書.xlsx")[1]
+        for expected in ("v3 / 2026/11/22", "2026/11/22 00:04 配備成功",
+                         "入力値 2026-11-21T15:04:58.123456Z", "2026/11/22 00:08"):
+            self.assertIn(expected, text)
+        self.assertNotIn("（UTC）", text)
+        self.assertNotIn("2026/11/22 00:00", text)
 
     def test_batch_collisions_and_invalid_batch(self):
         second = self.docs / "other.md"

@@ -1,0 +1,9 @@
+erDiagram
+    EQUIPMENT ||--o{ BOOKING : "対象備品"
+    SLOT ||--o{ BOOKING : "受取枠"
+    BOOKING {
+        int id PK
+        int equipment_id FK
+        int slot_id FK
+        string status
+    }

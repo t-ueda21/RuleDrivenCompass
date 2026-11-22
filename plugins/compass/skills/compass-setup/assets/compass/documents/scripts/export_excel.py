@@ -1,12 +1,15 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["markdown-it-py==4.0.0", "openpyxl==3.1.5"]
+# dependencies = ["markdown-it-py==4.0.0", "openpyxl==3.1.5", "pillow>=10.4,<14"]
 # ///
 """Export each RDC Markdown document as its own Excel workbook."""
 
 import argparse
 import re
+import sqlite3
+import sys
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from math import ceil
 from pathlib import Path
@@ -22,18 +25,35 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import IllegalCharacterError
 from openpyxl.worksheet.worksheet import Worksheet
 
+sys.dont_write_bytecode = True
+import defect_tracking as defects
+import design_files as design
+from check_document import node_text, table_rows, visible_text
+from excel_figures import FigureBlock, figures_for, place_image, render_mermaid, set_figure_print_area
+from issue_log import ledger_lock, read_ledger
+from rdc_dates import display_date_field, iso_date
+
 
 DOCUMENTS_DIR = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = DOCUMENTS_DIR.parent / "workflow"
+DEFECT_TEMPLATES = tuple(DOCUMENTS_DIR / "templates" / f"{phase}-defect-log.md" for phase in defects.PHASES)
 MARKDOWN = MarkdownIt("commonmark").enable("table")
 INVALID_SHEET_CHARACTERS = re.compile(r"[\[\]:*?/\\\x00-\x1f]")
 INVALID_FILE_CHARACTERS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 WINDOWS_DEVICE_NAME = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])", re.IGNORECASE)
 SECTION_LABEL = re.compile(r"\s*（(?:必須|本番必須|試作必須|補足|該当時)）$")
 LINE_BREAK = re.compile(r"<br\s*/?>", re.IGNORECASE)
+DATE_FIELD = re.compile(r"日時|日付|時刻|期限|(?:作成|更新|改訂|実施|記録|確認|決定|発行|承認|開始|終了|登録|公開|発見|対応|有効)日")
+UTC_LABEL = re.compile(r"\s*[（(]UTC[）)]", re.IGNORECASE)
+DAY_FORMAT = 'yyyy"/"mm"/"dd'
+MINUTE_FORMAT = DAY_FORMAT + ' hh:mm'
 TITLE_SHEET = "タイトル"
 REVISION_SHEET = "変更履歴"
 TEMPLATE_PREFIX = "テンプレート_"
+CUSTOMER_TITLE = "顧客確認事項一覧"
+DB_ANNEX_TITLE = "DB設計付表"
+DB_MODEL_SECTION = "データモデル（必須）"
+FIGURE_COLUMNS = {design.BASIC: "図の参照先（該当時）", design.FUNCTIONS: "シーケンス図", DB_MODEL_SECTION: "データモデル図"}
 BODY_TEXT = "192532"
 TABLE_LINE = Side(style="thin", color="ADBACA")
 HEADER_LINE = Side(style="thin", color="DDE7F0")
@@ -73,7 +93,7 @@ def template_sources() -> list[Path]:
             sources.append(source)
     if not sources:
         raise ValueError("工程のREADMEにテンプレートへのリンクがない。")
-    return sources + [WORKFLOW_DIR / "issue-tracking" / "references" / "template.md"]
+    return [*sources, WORKFLOW_DIR / "issue-tracking" / "references" / "template.md", *DEFECT_TEMPLATES]
 
 
 def inline_text(node: SyntaxTreeNode) -> str:
@@ -95,30 +115,56 @@ def inline_text(node: SyntaxTreeNode) -> str:
 
 
 def document_blocks(
-    root: SyntaxTreeNode, depth: int = 0
-) -> Iterator[TextBlock | TableBlock]:
+    root: SyntaxTreeNode, depth: int = 0, *, source: Path | None = None, figure_section: str | None = None
+) -> Iterator[TextBlock | TableBlock | FigureBlock]:
+    heading = ""
+    section = ""
     for node in root.children:
         if node.type in {"heading", "paragraph"}:
-            yield TextBlock(inline_text(node), node.tag if node.type == "heading" else "text")
+            text = inline_text(node)
+            if node.type == "heading":
+                heading = text
+                if node.tag == "h2":
+                    section = heading
+            yield TextBlock(text, node.tag if node.type == "heading" else "text")
+            if source is not None:
+                yield from figures_for(source, node)
         elif node.type == "table":
-            rows = [
-                [inline_text(cell) for cell in row.children]
-                for group in node.children
-                for row in group.children
-            ]
+            table = [row for group in node.children for row in group.children]
+            rows = [[inline_text(cell) for cell in row.children] for row in table]
             yield TableBlock(rows)
+            if source is None or not rows:
+                continue
+            for row in table[1:]:
+                caption = inline_text(row.children[0])
+                if section != figure_section:
+                    yield from figures_for(source, row, caption)
+                    continue
+                cells = dict(zip(rows[0], row.children))
+                column = FIGURE_COLUMNS[section]
+                if section == design.BASIC:
+                    decision = cells.get("適用判断")
+                    if decision is None or visible_text(node_text(decision)).strip() != "必要":
+                        continue
+                if column in cells:
+                    kind = visible_text(node_text(row.children[0])) if section == design.BASIC else column
+                    cell = cells[column]
+                    yield from figures_for(source, cell, caption, declared=node_text(cell), kind=kind)
         elif node.type in {"bullet_list", "ordered_list"}:
             start = int(node.attrGet("start") or 1)
             for number, item in enumerate(node.children, start):
-                blocks = list(document_blocks(item, depth + 1))
+                blocks = list(document_blocks(item, depth + 1, source=source, figure_section=figure_section))
                 if blocks and isinstance(blocks[0], TextBlock):
                     marker = f"{number}. " if node.type == "ordered_list" else "• "
                     blocks[0] = replace(blocks[0], text=f"{'  ' * depth}{marker}{blocks[0].text}")
                 yield from blocks
         elif node.type == "blockquote":
-            for block in document_blocks(node, depth):
+            for block in document_blocks(node, depth, source=source, figure_section=figure_section):
                 yield replace(block, kind="note") if isinstance(block, TextBlock) else block
         elif node.type in {"fence", "code_block"}:
+            if node.type == "fence" and node.info.strip() == "mermaid" and source is not None:
+                yield FigureBlock(heading or source.stem, render_mermaid(node.content.encode("utf-8")), 1.5)
+                continue
             if node.info.strip():
                 yield TextBlock(node.info.strip(), "note")
             for line in node.content.splitlines():
@@ -305,6 +351,12 @@ def write_table(sheet: Worksheet, row: int, block: TableBlock, widths: list[int]
         for column, value in enumerate(values, 1):
             cell = sheet.cell(row + offset, column)
             write_cell(cell, value)
+            if not header:
+                label = values[0] if record_form and column == 2 else rows[0][column - 1]
+                # When the user types a date in a blank dedicated field, Excel uses the same style.
+                # Mixed version/date fields can also contain numeric software versions.
+                if DATE_FIELD.search(label) and "版" not in label and label != "日時表記":
+                    cell.number_format = MINUTE_FORMAT if re.search("日時|時刻", label) else DAY_FORMAT
             if header:
                 cell.font = header_font
                 cell.fill = header_fill
@@ -327,14 +379,42 @@ def write_table(sheet: Worksheet, row: int, block: TableBlock, widths: list[int]
     return row + len(rows)
 
 
+def displayed_table(table: TableBlock) -> TableBlock:
+    headers = table.rows[0]
+    rows = [[UTC_LABEL.sub("（日本時間）", h) if DATE_FIELD.search(h) else h for h in headers]]
+    form = headers in (["記録項目", "内容"], ["項目", "内容"])
+    for values in table.rows[1:]:
+        if form:
+            label, value = values
+            rows.append([UTC_LABEL.sub("（日本時間）", label) if DATE_FIELD.search(label) else label,
+                         date_field(label, value)])
+        else:
+            rows.append([date_field(label, value) for label, value in zip(headers, values)])
+    return TableBlock(rows)
+
+
+def date_field(label: str, value: str) -> str:
+    if DATE_FIELD.search(label):
+        return display_date_field(value, utc_if_unspecified=bool(UTC_LABEL.search(label)))
+    return value
+
+
 def add_sheet(
-    workbook: Workbook, name: str, title: str, blocks: list[TextBlock | TableBlock]
+    workbook: Workbook, name: str, title: str, blocks: list[TextBlock | TableBlock | FigureBlock]
 ) -> None:
     sheet = workbook.create_sheet(unique_sheet_name(workbook, name))
+    blocks = [displayed_table(block) if isinstance(block, TableBlock) else block for block in blocks]
     tables = [block for block in blocks if isinstance(block, TableBlock)]
     widths = table_widths(tables)
     if len(tables) == 1 and tables[0].rows[0] == ["記録項目", "内容"]:
         widths[1] = max(widths[1], 48)
+    widest_image = max((b.display_size[0] for b in blocks if isinstance(b, FigureBlock)), default=0)
+    # Calibri 11's Excel column-width unit is 7 pixels at 96 dpi. Extend past the data columns for wide drawings.
+    extra_width = ceil(widest_image / 7) + 1 - sum(widths)
+    while extra_width > 0:
+        width = min(14, extra_width)
+        widths.append(width)
+        extra_width -= width
     for column, width in enumerate(widths, 1):
         sheet.column_dimensions[get_column_letter(column)].width = width
     sheet.sheet_view.showGridLines = False
@@ -342,6 +422,7 @@ def add_sheet(
     write_text(sheet, 1, TextBlock(title, "title"), widths)
 
     row = 3
+    last_image_row = 0
     for block in blocks:
         if isinstance(block, TableBlock):
             next_row = write_table(sheet, row, block, widths)
@@ -353,14 +434,20 @@ def add_sheet(
                     first_scroll_column = "D" if block.rows[0][:3] == issue_columns else "A"
                     sheet.freeze_panes = f"{first_scroll_column}{row + 1}"
             row = next_row + 1
+        elif isinstance(block, FigureBlock):
+            write_text(sheet, row, TextBlock(block.caption, "note"), widths)
+            row = place_image(sheet, row + 1, block)
+            last_image_row = row - 2
         else:
             write_text(sheet, row, block, widths)
             row += 1
+    if widest_image:
+        set_figure_print_area(sheet, widths, last_image_row)
 
 
 def add_content_sheets(
     workbook: Workbook,
-    body: list[tuple[str, list[TextBlock | TableBlock]]],
+    body: list[tuple[str, list[TextBlock | TableBlock | FigureBlock]]],
     layout: dict[str, list[str]],
 ) -> None:
     chapter_to_group = {chapter: name for name, chapters in layout.items() for chapter in chapters}
@@ -388,21 +475,69 @@ def add_content_sheets(
         add_sheet(workbook, SECTION_LABEL.sub("", heading), heading, content)
 
 
-def build_workbook(source: Path, layouts: dict[str, dict[str, list[str]]]) -> tuple[str, Workbook]:
-    blocks = list(document_blocks(read_markdown(source)))
-    if not blocks:
-        raise ValueError("出力できる文書の内容がない。")
-    title = source.stem
-    if isinstance(blocks[0], TextBlock) and blocks[0].kind == "h1":
-        title = blocks.pop(0).text or title
-    layout_title = title
-    if title not in layouts:
-        parts = title.rsplit(maxsplit=1)
-        if len(parts) == 2 and parts[1] in layouts:
-            layout_title = parts[1]
+def database_annex(source: Path, tree: SyntaxTreeNode) -> Path | None:
+    if source.resolve() == (WORKFLOW_DIR / "phase/detailed-design/references/template.md").resolve():
+        return design.DB_TEMPLATE
+    annex = None
+    section = ""
+    for node in tree.children:
+        if node.type == "heading" and node.tag == "h2":
+            section = inline_text(node)
+        if section == design.DATABASE and node.type == "table":
+            headers, *rows = table_rows(node)
+            for values in rows:
+                row = dict(zip(headers, values))
+                if visible_text(row.get("適用判断", "")).strip() == "必要":
+                    if annex is not None:
+                        raise ValueError("DB設計付表の適用行が重複している。")
+                    annex = design.annex_from_row(source, row)
+    return annex
 
-    intro: list[TextBlock | TableBlock] = []
-    sections: list[tuple[str, list[TextBlock | TableBlock]]] = []
+
+@dataclass(frozen=True)
+class WorkbookSource:
+    tree: SyntaxTreeNode
+    title: str
+    layout_title: str
+    annex: Path | None
+
+    @classmethod
+    def read(cls, source: Path, layouts: dict[str, dict[str, list[str]]]):
+        tree = read_markdown(source)
+        first = next(document_blocks(tree), None)
+        if first is None:
+            raise ValueError(f"出力できる文書の内容がない。{source}")
+        title = first.text if isinstance(first, TextBlock) and first.kind == "h1" and first.text else source.stem
+        parts = title.rsplit(maxsplit=1)
+        name = parts[-1] if parts else title
+        if name in {label + "不具合管理表" for label in defects.PHASES.values()}:
+            layout_title = "不具合管理表"
+        else:
+            layout_title = name if name in layouts or name == DB_ANNEX_TITLE else title
+        annex = database_annex(source, tree) if layout_title == "詳細設計書" else None
+        return cls(tree, title, layout_title, annex)
+
+
+def build_workbook(source: Path, layouts: dict[str, dict[str, list[str]]], *,
+                   document: WorkbookSource | None = None) -> tuple[str, Workbook]:
+    document = document or WorkbookSource.read(source, layouts)
+    title, layout_title, annex = document.title, document.layout_title, document.annex
+    if layout_title == DB_ANNEX_TITLE:
+        raise ValueError(f"DB設計付表を収録する詳細設計書を入力に指定する。{source}")
+    figure_section = {"基本設計書": design.BASIC, "詳細設計書": design.FUNCTIONS}.get(layout_title)
+    blocks = list(document_blocks(document.tree, source=source, figure_section=figure_section))
+    if blocks and isinstance(blocks[0], TextBlock) and blocks[0].kind == "h1":
+        blocks.pop(0)
+    if annex is not None:
+        extra = list(document_blocks(read_markdown(annex), source=annex, figure_section=DB_MODEL_SECTION))
+        start = next((i for i, item in enumerate(extra)
+                      if isinstance(item, TextBlock) and item.kind == "h2"), None)
+        if start is None:
+            raise ValueError(f"DB設計付表の章がない。{annex}")
+        blocks.extend(extra[start:])
+
+    intro: list[TextBlock | TableBlock | FigureBlock] = []
+    sections: list[tuple[str, list[TextBlock | TableBlock | FigureBlock]]] = []
     current = intro
     for block in blocks:
         if isinstance(block, TextBlock) and block.kind == "h2":
@@ -411,10 +546,10 @@ def build_workbook(source: Path, layouts: dict[str, dict[str, list[str]]]) -> tu
         else:
             current.append(block)
 
-    cover: list[TextBlock | TableBlock] = []
-    revisions: list[TextBlock | TableBlock] = []
+    cover: list[TextBlock | TableBlock | FigureBlock] = []
+    revisions: list[TextBlock | TableBlock | FigureBlock] = []
     revision_title = REVISION_SHEET
-    body: list[tuple[str, list[TextBlock | TableBlock]]] = []
+    body: list[tuple[str, list[TextBlock | TableBlock | FigureBlock]]] = []
     if intro:
         if all(isinstance(block, TextBlock) and block.kind == "note" for block in intro):
             cover.extend(intro)
@@ -445,6 +580,88 @@ def build_workbook(source: Path, layouts: dict[str, dict[str, list[str]]]) -> tu
     return title, workbook
 
 
+@dataclass
+class SharedDecision:
+    ticket: str
+    day: str
+    summary: str
+    reference: str
+
+
+def customer_history(public_ids: set[str], history: list[dict[str, str]]) -> tuple[TableBlock, TableBlock]:
+    # Revoking sharing also withdraws earlier snapshots from later customer exports.
+    last_private = {entry["課題 ID"]: index for index, entry in enumerate(history)
+                    if entry.get("共有範囲") != "顧客共有"}
+    changes: list[tuple[list[str], SharedDecision | None]] = []
+    decisions: list[SharedDecision] = []
+    last_decision: dict[str, SharedDecision] = {}
+    decision_dates: dict[str, str] = {}
+    for index, entry in enumerate(history):
+        ticket = entry["課題 ID"]
+        action = entry["操作"]
+        day = entry["記録日"]
+        if action in {"決定", "再検討"}:
+            last_decision.pop(ticket, None)
+            if action == "決定":
+                decision_dates[ticket] = day
+            else:
+                decision_dates.pop(ticket, None)
+        elif action == "引継ぎ" and entry["状態"] in {"対応待ち", "完了"} and entry.get("回答・決定内容"):
+            # Importing the old record today does not make today its decision date.
+            try:
+                decision_dates[ticket] = iso_date(entry.get("回答・決定日", ""))
+            except ValueError:
+                decision_dates[ticket] = "未確認（旧台帳）"
+        if ticket not in public_ids or index <= last_private.get(ticket, -1):
+            continue
+        if action == "照会" and entry.get("顧客向け確認事項") and entry.get("判断区分") == "顧客判断":
+            changes.append(([day, ticket, "確認依頼"], None))
+        if action not in {"決定", "更新", "反映"} or ticket not in decision_dates:
+            continue
+        summary = entry.get("顧客向け決定内容", "")
+        reference = entry.get("顧客向け反映先", "") if entry["状態"] == "完了" else ""
+        record = last_decision.get(ticket)
+        if record is None:
+            if not summary:
+                continue
+            record = SharedDecision(ticket, decision_dates[ticket], summary, reference)
+            decisions.append(record)
+            last_decision[ticket] = record
+            changes.append(([day, ticket, "決定を記録" if action == "決定" else "決定を共有"], record))
+        elif (record.summary, record.reference) != (summary, reference):
+            record.summary, record.reference = summary, reference
+            label = "反映先を確認" if action == "反映" else "共有内容を更新"
+            changes.append(([day, ticket, label], record))
+    revisions = [["日付", "課題 ID", "変更内容"]]
+    revisions.extend(row for row, decision in changes if decision is None or decision.summary)
+    published = [["課題 ID", "決定日", "決定内容", "反映先"]]
+    published.extend([d.ticket, d.day, d.summary, d.reference] for d in decisions if d.summary)
+    return TableBlock(revisions), TableBlock(published)
+
+
+def customer_workbook(source: Path) -> Workbook:
+    """Build a new workbook exclusively from approved public fields."""
+    current, history = read_ledger(source)
+    public = {row["課題 ID"]: row for row in current if row.get("共有範囲") == "顧客共有"}
+    waiting = [["課題 ID", "確認事項・選択肢・影響", "回答期限"]]
+    for ticket, row in public.items():
+        if row["状態"] == "確認待ち" and row.get("判断区分") == "顧客判断":
+            question = row.get("顧客向け確認事項", "").strip()
+            if not question:
+                raise ValueError(f"{ticket} — 顧客向け確認事項を記録する。")
+            waiting.append([ticket, question, row.get("顧客向け回答期限", "")])
+    revisions, decisions = customer_history(set(public), history)
+
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    add_sheet(workbook, TITLE_SHEET, CUSTOMER_TITLE, [TableBlock([
+        ["記録項目", "内容"], ["確認待ち", str(len(waiting) - 1)], ["決定履歴", str(len(decisions.rows) - 1)],
+    ])])
+    for name, table in ((REVISION_SHEET, revisions), ("確認待ち", TableBlock(waiting)), ("決定履歴", decisions)):
+        add_sheet(workbook, name, name, [table])
+    return workbook
+
+
 def save_workbook(workbook: Workbook, output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=output.parent, suffix=".xlsx", delete=False) as file:
@@ -456,50 +673,92 @@ def save_workbook(workbook: Workbook, output: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def export_internal(books: Path, filename: str | None, documents: list[Path], include_templates: bool) -> None:
+    templates = []
+    if include_templates or any(path.name == "template.md" for path in documents):
+        templates = [path.resolve() for path in template_sources()]
+    sources = [*templates, *documents] if include_templates else documents
+    layouts = workbook_layouts()
+    inputs = {}
+    for source in dict.fromkeys(sources):
+        if source.suffix.casefold() not in {".md", ".markdown"}:
+            raise ValueError(f"Markdownファイルを指定する。{source}")
+        inputs[source] = WorkbookSource.read(source, layouts)
+    annexes = {document.annex for document in inputs.values() if document.annex is not None}
+    books_to_export = {path: doc for path, doc in inputs.items() if path not in annexes}
+    if filename is not None and len(books_to_export) != 1:
+        raise ValueError("複数の文書は books/ に文書名で出力する。-o を省略する。")
+    names: set[str] = set()
+    exports = []
+    for source, document in books_to_export.items():
+        try:
+            title, workbook = build_workbook(source, layouts, document=document)
+        except (OSError, ValueError, IllegalCharacterError) as error:
+            raise ValueError(f"{source} — {error}")
+        template = (
+            source in templates
+            or source in DEFECT_TEMPLATES
+            or (source.parent.parts[-3:] == (".compass", "documents", "templates")
+                and source.name in {p.name for p in DEFECT_TEMPLATES})
+            or source.match(".compass/workflow/phase/*/references/template.md")
+            or source.match(".compass/workflow/issue-tracking/references/template.md")
+        )
+        destination = books / output_filename(title, names, template=template, name=filename)
+        if destination.name.casefold() == f"{CUSTOMER_TITLE}.xlsx".casefold():
+            raise ValueError(f"{destination.name} は --audience customer の出力用。")
+        if destination.resolve() != destination or destination.is_dir():
+            raise ValueError(f"books/ 直下の通常ファイルを指定する。{destination}")
+        exports.append((destination, workbook))
+    for destination, workbook in exports:
+        save_workbook(workbook, destination)
+        print(f"{destination.resolve()} に{len(workbook.worksheets)}シートを出力")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="RDCのMarkdown文書をプロジェクト直下の books/ に１文書１ブックで出力する。")
     parser.add_argument("documents", nargs="*", type=Path, metavar="MARKDOWN")
-    parser.add_argument("--templates", action="store_true", help="工程と課題管理のテンプレートを出力する")
+    parser.add_argument("--templates", action="store_true", help="工程・課題管理・工程別不具合管理のテンプレートを出力する")
+    parser.add_argument("--defects", action="store_true", help="単体・結合・総合の不具合管理表を試験履歴から3冊出力する")
+    parser.add_argument("--audience", choices=("internal", "customer"), default="internal",
+                        help="customer は案件台帳の共有可能な項目を顧客用ブックに出力する")
     parser.add_argument(
         "-o", "--output", type=Path, metavar="OUTPUT",
         help="既定は books/。単一文書はファイル名または books/ファイル名.xlsx を指定できる。",
     )
     args = parser.parse_intermixed_args()
-    if not args.templates and not args.documents:
-        parser.error("Markdownファイルまたは --templates を指定する。")
+    if args.audience == "internal" and not (args.templates or args.defects or args.documents):
+        parser.error("Markdownファイル、--templates、--defects のいずれかを指定する。")
     try:
         documents = [path.expanduser().resolve() for path in args.documents]
         books, filename = books_output(args.output, documents)
-        templates = []
-        if args.templates or any(path.name == "template.md" for path in documents):
-            templates = [path.resolve() for path in template_sources()]
-        sources = [*templates, *documents] if args.templates else documents
-        input_paths = dict.fromkeys(sources)
-        if filename is not None and len(input_paths) != 1:
-            parser.error("複数の文書は books/ に文書名で出力する。-o を省略する。")
-        layouts = workbook_layouts()
-        names: set[str] = set()
-        exports = []
-        for source in input_paths:
-            if source.suffix.casefold() not in {".md", ".markdown"}:
-                parser.error(f"Markdownファイルを指定する。{source}")
-            try:
-                title, workbook = build_workbook(source, layouts)
-            except (OSError, ValueError, IllegalCharacterError) as error:
-                parser.error(f"{source} — {error}")
-            template = (
-                source in templates
-                or source.match(".compass/workflow/phase/*/references/template.md")
-                or source.match(".compass/workflow/issue-tracking/references/template.md")
-            )
-            destination = books / output_filename(title, names, template=template, name=filename)
-            if destination.resolve() != destination or destination.is_dir():
-                raise ValueError(f"books/ 直下の通常ファイルを指定する。{destination}")
-            exports.append((destination, workbook))
-        for destination, workbook in exports:
-            save_workbook(workbook, destination)
-            print(f"{destination.resolve()} に{len(workbook.worksheets)}シートを出力")
-    except (OSError, ValueError) as error:
+        if args.audience == "customer":
+            ledger = books.parent / ".compass/records/issue-log.md"
+            if (args.templates or args.defects or not (books.parent / ".compass/README.md").is_file()
+                    or ledger.resolve() != ledger or documents not in ([], [ledger])):
+                parser.error("顧客向けExcelの入力は導入先の .compass/records/issue-log.md だけを指定する。")
+            output = books / f"{CUSTOMER_TITLE}.xlsx"
+            if filename not in (None, output.name) or output.resolve() != output or output.is_dir():
+                parser.error(f"顧客向けExcelの保存先は books/{output.name}。")
+            with ledger_lock(ledger):
+                save_workbook(customer_workbook(ledger), output)
+            print(f"{output} に顧客向けの4シートを出力")
+            return
+        root = books.parent
+        old_ledger = root / defects.LEGACY_LEDGER
+        export_all_defects = args.defects or old_ledger in documents
+        ledger_paths = [root / path for path in defects.LEDGERS.values()]
+        if export_all_defects:
+            if filename is not None:
+                parser.error("不具合管理表は工程別に3冊出力する。-o は books/ を指定するか省略する。")
+            if not (root / ".compass/README.md").is_file():
+                parser.error("不具合管理表の出力先は Compass の導入先プロジェクト。")
+            defects.project(root)
+            documents = [p for p in documents if p != old_ledger] + ledger_paths
+        # Read the three projections and publish their workbooks from the same locked snapshot.
+        lock = ledger_lock(old_ledger) if any(p in ledger_paths for p in documents) else nullcontext()
+        with lock:
+            export_internal(books, filename, documents, args.templates)
+    except (OSError, ValueError, sqlite3.Error) as error:
         parser.error(str(error))
 
 

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["markdown-it-py==4.0.0"]
+# dependencies = ["markdown-it-py==4.0.0", "pillow>=10.4,<14"]
 # ///
 """Check and record RDC phase entry and completion decisions."""
 
@@ -18,11 +18,23 @@ from markdown_it.tree import SyntaxTreeNode
 
 sys.dont_write_bytecode = True
 from check_document import (
-    SCREEN_REVIEW, TEST_OUTCOMES, cell_error, digest, inspect_document, item_id,
-    read_sections, release_publication, section_rows,
+    SCREEN_REVIEW, TEST_OUTCOMES, cell_error, check_design_artifacts, check_requirement_decisions, digest,
+    inspect_document, issue_references,
+    item_id, read_sections, release_publication, section_rows, visible_text,
 )
-from target_trace import match_targets
+import design_files
+from gate_snapshot import (
+    DATABASE, ROW_EVIDENCE, Gate, IssueDecisions, changed_decisions, changed_files, load_gates,
+    review_problems,
+)
+from issue_log import ISSUE_ID, LEDGER
+from rdc_dates import display_datetime
+from target_trace import MARKDOWN_FILES, match_targets
+import readiness
 import test_history as journal
+import acceptance
+import test_preparation as preparation
+import defect_tracking as defects
 
 
 PHASE_ORDERS = {
@@ -58,28 +70,6 @@ TEST_SOURCES = {
     ),
 }
 CASE_COLUMN = "ケース ID・項目名"
-DATABASE = Path(".compass/records/phase-gates.sqlite3")
-
-
-@dataclass
-class Gate:
-    mode: str
-    scope: list[str]
-    targets: list[str]
-    inputs: dict[str, str]
-    status: str = "作業中"
-    documents: dict[str, str] = field(default_factory=dict)
-    evidence: dict[str, str] = field(default_factory=dict)
-    issues: list[str] = field(default_factory=list)
-    restart_required: bool = False
-    note: str = ""
-    updated: str = ""
-    legacy_tests: bool = False
-    target_checks: dict[str, str] | None = None
-    release_review: str = ""
-    publication: str = ""
-
-
 @dataclass(frozen=True)
 class Decision:
     status: str
@@ -96,32 +86,12 @@ def fingerprint(root: Path, paths: list[Path]) -> dict[str, str]:
     return files
 
 
-def changed_files(root: Path, *snapshots: dict[str, str]) -> list[str]:
-    saved_versions: dict[str, set[str]] = {}
-    for files in snapshots:
-        for name, saved in files.items():
-            saved_versions.setdefault(name, set()).add(saved)
-
-    problems = []
-    for name, versions in saved_versions.items():
-        try:
-            if {digest(root / name)} != versions:
-                problems.append(f"確認した版から変更された。{name}")
-        except OSError:
-            problems.append(f"確認した資料を読み取れない。{name}")
-    return problems
-
-
-def load_gates(conn: sqlite3.Connection, work_id: str) -> dict[str, Gate]:
-    gates = {}
-    for phase, value in conn.execute(
-        "SELECT phase, value FROM phase_gates WHERE work_id = ?", (work_id,)
-    ):
-        data = json.loads(value)
-        if "legacy_tests" not in data and phase in TEST_SOURCES:
-            data["legacy_tests"] = bool(data.get("documents")) or data.get("status") == "通過"
-        gates[phase] = Gate(**data)
-    return gates
+def screen_tickets(documents: list[dict[str, list[SyntaxTreeNode]]]) -> set[str]:
+    return {
+        item_id(row["課題 ID"])
+        for document in documents for row in section_rows(document, SCREEN_REVIEW)
+        if row.get("課題 ID")
+    }
 
 
 def save_gate(conn: sqlite3.Connection, work_id: str, phase: str, gate: Gate) -> None:
@@ -134,18 +104,21 @@ def save_gate(conn: sqlite3.Connection, work_id: str, phase: str, gate: Gate) ->
 
 
 def previous_issues(
-    root: Path, gates: dict[str, Gate], scope: list[str], phase: str
+    root: Path, gates: dict[str, Gate], scope: list[str], phase: str, decisions: IssueDecisions,
 ) -> list[str]:
     issues = []
     for previous in scope[:scope.index(phase)]:
         gate = gates.get(previous)
-        if gate is None or gate.status != "通過":
+        if gate is None:
+            issues.append(f"{previous} のゲートが通過していない")
+            continue
+        problems = review_problems(root, previous, gate, decisions)
+        if gate.status != "通過":
             issues.append(f"{previous} のゲートが通過していない")
         else:
-            problems = changed_files(root, gate.inputs, gate.documents, gate.evidence)
             _, target_problems = stored_target_checks(root, gates, previous)
             problems.extend(target_problems)
-            issues.extend(f"{previous} — {problem}" for problem in problems)
+        issues.extend(f"{previous} — {problem}" for problem in problems)
     return issues
 
 
@@ -176,12 +149,47 @@ def upstream_documents(gates: dict[str, Gate], phase: str) -> dict[str, str]:
     return upstream.documents if upstream else {}
 
 
+def linked_design_inputs(root: Path, phase: str, documents: dict[str, str]) -> dict[str, str]:
+    headings = {"unit-testing": (design_files.FUNCTIONS, design_files.DATABASE),
+                "integration-testing": (design_files.BASIC,)}.get(phase)
+    versions = {}
+    if not headings:
+        return versions
+    for name in documents:
+        source = root / name
+        if source.suffix.lower() not in MARKDOWN_FILES:
+            continue
+        sections = read_sections(source)
+        if not any(title in sections for title in headings):
+            continue
+        problems, assets = check_design_artifacts(TEST_SOURCES[phase].phase, source, sections)
+        if problems:
+            raise ValueError(f"{name} — " + "、".join(problems))
+        for path, version in assets.items():
+            key = path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
+            if key in versions and versions[key] != version:
+                raise ValueError(f"設計資料の版が照合中に変わった。{key}")
+            versions[key] = version
+    return versions
+
+
+def trial_sources(gates: dict[str, Gate], phase: str) -> dict[str, str]:
+    gate = gates[phase]
+    return {**gate.inputs, **upstream_documents(gates, phase), **(gate.design_inputs or {})}
+
+
 def stored_target_checks(
     root: Path, gates: dict[str, Gate], phase: str
 ) -> tuple[dict[str, str], list[str]]:
     gate = gates[phase]
     if phase not in TEST_SOURCES:
         return {}, []
+    if gate.design_inputs is None:
+        try:
+            if linked_design_inputs(root, phase, {**gate.inputs, **upstream_documents(gates, phase)}):
+                return {}, ["設計図・DB設計付表の試行版が未登録。start で確認する"]
+        except (OSError, ValueError) as error:
+            return {}, [f"設計図・DB設計付表を start で再確認する。{error}"]
     if gate.target_checks is not None:
         return gate.target_checks, []
     sources = {**gate.inputs, **upstream_documents(gates, phase)}
@@ -208,10 +216,12 @@ def publication_details(gate: Gate, *, stale: bool = False) -> list[str]:
 
 
 def test_issues(
-    phase: str, targets: list[str], documents: list[dict[str, list[SyntaxTreeNode]]], finals: dict
+    phase: str, targets: list[str], documents: list[dict[str, list[SyntaxTreeNode]]], finals: dict,
+    *, source_items=None, root=None,
 ) -> list[str]:
     target_column = TEST_SOURCES[phase].case_column
     cases: dict[str, str] = {}
+    case_fields = {}
     runs: dict[str, str] = {}
     completed: set[str] = set()
     judged: set[str] = set()
@@ -222,6 +232,7 @@ def test_issues(
             if case in cases:
                 issues.append(f"試験ケース ID が重複している。{case}")
             cases[case] = item_id(row[target_column])
+            case_fields[case] = row
 
     for sections in documents:
         for row in section_rows(sections, "実行結果（必須）"):
@@ -244,6 +255,8 @@ def test_issues(
             "対応するケース・実行 ID",
         )
         verdict = "判定"
+        criteria = acceptance.criteria_for(source_items or {}, documents)
+        scopes = acceptance.scope_rows(case_fields, finals, criteria, root)
     else:
         title, column, links = (
             "試験範囲と完了判定（必須）",
@@ -264,6 +277,25 @@ def test_issues(
             ):
                 issues.append(f"{key} の最終不合格ケースと対象範囲の合格判定が一致しない")
             references = set(re.split(r"[`\s,、/／]+", row[links]))
+            if phase == acceptance.PHASE and key in scopes:
+                expected = scopes[key]
+                decision = visible_text(row[verdict]).strip().removeprefix("全件")
+                if decision != expected[2] or expected[2] in ("判定不能", "実施不能"):
+                    issues.append(f"{key} の条件全体の判定は {expected[2]}。未確認の範囲 {expected[4]}。"
+                                  "原証跡を照合し、不足は同じケース ID で再試験する")
+                required_refs = set(re.split(r"[\s、/]+", expected[1]))
+                if not required_refs <= references:
+                    issues.append(f"{key} の対象範囲に、観測に対応するケース・実行 ID を記録する。{expected[1]}")
+                for index in (3, 4):
+                    # Keep the generated observations visible; the remaining-impact cell may add context.
+                    value = visible_text(row[acceptance.COLUMNS[index]])
+                    lines = [visible_text(line) for line in expected[index].splitlines()]
+                    if index == 3:
+                        matches = value.splitlines() == lines
+                    else:
+                        matches = expected[4].startswith("該当なし（") or all(line in value for line in lines)
+                    if not matches:
+                        issues.append(f"{key} の「{acceptance.COLUMNS[index]}」を test-report と照合する。{expected[index]}")
             matching_runs = (
                 runs[run]
                 for run in references & runs.keys()
@@ -306,11 +338,30 @@ def start_phase(
     if args.target_map and args.phase not in TEST_SOURCES:
         raise ValueError("--target-map は試験工程の対象 ID の照合に指定する")
 
-    problems = previous_issues(root, gates, scope, args.phase)
+    decisions = IssueDecisions.read(root, args.work_id)
+    gate = current or Gate(args.mode, scope, [], {})
+    gate.linked_issues = sorted(set(gate.linked_issues).union(args.issue_id))
+    for key in decisions.scoped_ids(args.phase):
+        if decisions.by_id[key]["判定時点"] == "完了前":
+            gate.finish_decisions.setdefault(key, "")
+    entry, problems = decisions.check(args.phase, gate, finish=False)
+    if args.no_external:
+        readiness.register(conn, root, args.work_id)
+    resources = readiness.Review.read(root, args.work_id, conn)
+    external = resources.assess(args.phase, "start")
+    if resources.record or args.phase in readiness.REVIEWED_PHASES:
+        gate.external_entry = external.versions
+    problems.extend(external.problems)
+    problems.extend(previous_issues(root, gates, scope, args.phase, decisions))
     if problems:
+        gate.entry_decisions = entry
+        gate.status, gate.restart_required, gate.issues = "保留", True, []
+        save_gate(conn, args.work_id, args.phase, gate)
+        invalidate_following(conn, args.work_id, gates, scope, args.phase)
         return Decision("保留", problems)
 
     inputs: dict[str, str] = {}
+    design_inputs = None
     checks = None
     if args.phase in TEST_SOURCES:
         if not targets:
@@ -334,13 +385,14 @@ def start_phase(
             if not originals:
                 raise ValueError("対象 ID の根拠となる上流資料を --input-evidence で指定する")
             checks, problems = verify_targets(args.phase, args.mode, targets, root, originals, map_name)
-            problems.extend(changed_files(root, source_documents, inputs))
+            design_inputs = linked_design_inputs(root, args.phase, originals)
+            problems.extend(changed_files(root, source_documents, inputs, design_inputs))
         except (OSError, ValueError) as error:
             problems = [f"対象 ID の照合待ち（{', '.join(targets)}）。{error}"]
         if problems:
             # A rejected first request must not lock a typo as the work item's target.
-            gate = current or Gate(args.mode, scope, [], {})
             gate.inputs, gate.target_checks = inputs, checks or {}
+            gate.entry_decisions = entry
             gate.status, gate.restart_required, gate.issues = "保留", True, problems
             save_gate(conn, args.work_id, args.phase, gate)
             invalidate_following(conn, args.work_id, gates, scope, args.phase)
@@ -349,39 +401,18 @@ def start_phase(
         inputs = fingerprint(root, args.input_evidence)
 
     gate = Gate(args.mode, scope, targets, inputs, legacy_tests=bool(current and current.legacy_tests),
-                target_checks=checks)
+                target_checks=checks, linked_issues=gate.linked_issues,
+                document_issues=gate.document_issues, entry_decisions=entry, finish_decisions=gate.finish_decisions,
+                design_inputs=design_inputs)
+    gate.external_entry = external.versions if resources.record or args.phase in readiness.REVIEWED_PHASES else None
     save_gate(conn, args.work_id, args.phase, gate)
     invalidate_following(conn, args.work_id, gates, scope, args.phase)
     details = [f"対象 ID {', '.join(targets)}"] if targets else []
     details.extend(f"{key} — {result}" for key, result in (checks or {}).items())
+    if entry:
+        details.append(f"着手前に確認した課題 ID {', '.join(sorted(entry))}")
+    details.extend(resources.summary(args.phase))
     return Decision("着手可", details)
-
-
-def screen_feedback_issues(root: Path, sections: list[dict[str, list[SyntaxTreeNode]]]) -> list[str]:
-    tickets = {
-        item_id(row["課題 ID"]) for document in sections for row in section_rows(document, SCREEN_REVIEW)
-    }
-    if not tickets:
-        return []
-    log = root / ".compass/records/issue-log.md"
-    try:
-        records = section_rows(read_sections(log), "課題一覧")
-    except (OSError, ValueError) as error:
-        return [f"画面試作の課題管理表を確認できない。{log} — {error}"]
-
-    errors = []
-    for ticket in sorted(tickets):
-        entries = [row for row in records if item_id(row.get("課題 ID", "")) == ticket]
-        if len(entries) != 1:
-            errors.append(f"画面試作に対応する課題 {ticket} を課題管理表で一意に特定できない")
-            continue
-        entry = entries[0]
-        if entry.get("状態") not in {"対応待ち", "完了"} or any(
-            cell_error(entry.get(field, ""), required=True)
-            for field in ("確認先", "回答・決定日", "回答・決定内容", "判断根拠・参照先")
-        ):
-            errors.append(f"画面試作の課題 {ticket} に利用者の回答・決定と根拠を記録する")
-    return errors
 
 
 def finish_phase(
@@ -391,6 +422,8 @@ def finish_phase(
     if gate is None or gate.restart_required:
         raise ValueError(f"{args.phase} の着手を start で確認する")
 
+    decisions = IssueDecisions.read(root, args.work_id)
+    gate.linked_issues = sorted(set(gate.linked_issues).union(args.issue_id))
     issues = []
     documents: dict[str, str] = {}
     evidence: dict[str, str] = {}
@@ -400,6 +433,10 @@ def finish_phase(
         issues.append("完了条件の証跡が指定されていない")
     if args.review != "confirmed":
         issues.append("工程 Skill の完了条件の確認が完了していない")
+    resources = readiness.Review.read(root, args.work_id, conn)
+    external = resources.assess(args.phase, "finish")
+    issues.extend(external.problems)
+    issues.extend(resources.entry_changes(args.phase, gate.external_entry))
     for paths, fingerprints in ((args.document, documents), (args.evidence, evidence)):
         for path in paths:
             try:
@@ -408,10 +445,17 @@ def finish_phase(
                 issues.append(f"資料を読み取れない。{path} — {error}")
 
     sections = []
+    inspected = []
     publication_decisions = []
     for name in documents:
         try:
             inspection = inspect_document(args.phase, root / name, gate.mode)
+            for path, version in inspection.design_evidence.items():
+                asset = path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
+                if asset in evidence and evidence[asset] != version:
+                    issues.append(f"設計資料の版が照合中に変わった。{asset}")
+                evidence[asset] = version
+            inspected.append(inspection.sections)
             issues.extend(f"{name} — {problem}" for problem in inspection.blocking)
             if args.phase == "release":
                 decision, blockers = release_publication(inspection.sections)
@@ -421,23 +465,62 @@ def finish_phase(
                 sections.append(inspection.sections)
         except (OSError, ValueError) as error:
             issues.append(f"{name} — {error}")
+    prior_references = gate.document_issues
+    gate.external_refs = sorted(readiness.references(
+        visible_text(value) for document in inspected for section in readiness.REFERENCE_SECTIONS.get(args.phase, ())
+        for row in section_rows(document, section, all_tables=True) for value in row.values()
+    ))
+    issues.extend(resources.reference_problems(gate.external_refs))
+    gate.document_issues = sorted(issue_references(args.phase, inspected))
+    decision_versions, decision_issues = decisions.check(args.phase, gate, finish=True)
+    entry, entry_problems = decisions.check(args.phase, gate, finish=False)
+    decision_issues.extend(entry_problems)
+    decision_issues.extend(changed_decisions(gate.entry_decisions, entry, "start"))
+    screens = {}
+    exclusions = {}
     if args.phase == "requirements-definition":
-        issues.extend(screen_feedback_issues(root, sections))
+        exclusion_tickets = set()
+        for document in inspected:
+            tickets, problems = check_requirement_decisions(document, decisions.by_id)
+            exclusion_tickets.update(tickets)
+            issues.extend(problems)
+        exclusions = decisions.exclusion_versions(exclusion_tickets)
+        screens, screen_problems = decisions.check_screen(screen_tickets(sections))
+        decision_issues.extend(screen_problems)
+    if LEDGER.as_posix() in evidence and (decision_versions or screens or exclusions or gate.document_issues):
+        evidence[LEDGER.as_posix()] = ROW_EVIDENCE
     counts = []
+    defect_checks = {}
     if args.phase in TEST_SOURCES:
         plan = journal.plans_for(conn, args.work_id).get(args.phase)
         attempts = journal.attempts_for(conn, args.work_id) if plan else {}
         issues.extend(journal.completion_issues(root, args.phase, plan, attempts, sections))
+        issues.extend(defects.completion_issues(conn, root, args.work_id, args.phase, defect_checks, evidence))
         finals = {case: runs[-1] for (phase, case), runs in attempts.items() if phase == args.phase}
-        issues.extend(test_issues(args.phase, gate.targets, sections, finals))
-        versions = {**gate.inputs, **upstream_documents(gates, args.phase)}
+        issues.extend(resources.unplanned(args.phase, plan["cases"] if plan else {}))
+        recorded_cases = [(case, entry["fields"]) for case, entry in (plan or {}).get("cases", {}).items()]
+        current_cases = [(item_id(row[CASE_COLUMN]), row) for document in inspected
+                         for row in section_rows(document, journal.CASE_SECTION) if CASE_COLUMN in row]
+        for case, fields in recorded_cases + current_cases:
+            issues.extend(journal.external_case_problems(resources, args.phase, case, fields))
+        for run in finals.values():
+            if run.final in TEST_OUTCOMES[:2]:
+                issues.extend(resources.trial_changes(args.phase, run))
+        source_versions = trial_sources(gates, args.phase)
+        criteria = {}
+        if args.phase == acceptance.PHASE:
+            try:
+                criteria = acceptance.source_items(root, source_versions, gate.mode)
+            except (OSError, ValueError) as error:
+                issues.append(f"受け入れ条件・成功条件の原本を照合できない。{error}")
+        issues.extend(test_issues(args.phase, gate.targets, sections, finals, source_items=criteria, root=root))
         for case, run in finals.items():
             if run.final not in TEST_OUTCOMES[:2]:
                 continue
             recorded = run.start["baseline"]
             # Older attempts can prove the same sources through an explicit baseline.
-            names = run.start.get("target_inputs", versions)
-            if {name: recorded.get(name) for name in names} != versions:
+            names = run.start.get("target_inputs", source_versions)
+            if {name: recorded.get(name) for name in names} != source_versions:
                 issues.append(f"{case} — 最終試行の対象資料と現在の照合版が異なる。同じケース ID で再試験する")
         if plan:
             counts = journal.count_lines(((args.phase, key) for key in plan["cases"]), attempts)
@@ -447,10 +530,10 @@ def finish_phase(
                         {run.result["log"]: run.result["hash"] for run in runs if run.result}
                     )
 
-    issues.extend(previous_issues(root, gates, gate.scope, args.phase))
+    decision_issues.extend(previous_issues(root, gates, gate.scope, args.phase, decisions))
     _, target_problems = stored_target_checks(root, gates, args.phase)
     issues.extend(target_problems)
-    issues.extend(changed_files(root, gate.inputs, documents, evidence))
+    issues.extend(changed_files(root, gate.inputs, gate.design_inputs or {}, documents, evidence))
     if args.phase == "release":
         gate.release_review = args.review
         if "公開不可" in publication_decisions:
@@ -461,17 +544,29 @@ def finish_phase(
             gate.publication = "保留"
         if gate.publication != "公開可" and not issues:
             issues.append("公開可否を確認する")
-    status = "保留" if issues else "通過"
-    if (gate.status, gate.documents, gate.evidence) != (status, documents, evidence):
+    status = "保留" if issues or decision_issues else "通過"
+    external_finish = external.versions if resources.record or args.phase in readiness.REVIEWED_PHASES else None
+    if ((gate.status, gate.documents, gate.evidence) != (status, documents, evidence)
+            or gate.finish_decisions != decision_versions or (gate.screen_decisions or {}) != screens
+            or gate.exclusion_decisions != exclusions
+            or gate.document_issues != prior_references or gate.external_finish != external_finish
+            or gate.defect_checks != defect_checks):
         invalidate_following(conn, args.work_id, gates, gate.scope, args.phase)
+    gate.external_finish = external_finish
+    gate.defect_checks = defect_checks
     gate.status = status
     gate.documents = documents
     gate.evidence = evidence
+    gate.finish_decisions = decision_versions
+    gate.screen_decisions = screens
+    gate.exclusion_decisions = exclusions
     gate.note = args.note
     gate.issues = issues
     save_gate(conn, args.work_id, args.phase, gate)
     details = publication_details(gate) if args.phase == "release" else []
-    return Decision(status, details + issues + counts, gate.note)
+    if status == "通過" and decision_versions:
+        details.append(f"反映を確認した課題 ID {', '.join(sorted(decision_versions))}")
+    return Decision(status, details + issues + list(dict.fromkeys(decision_issues)) + counts, gate.note)
 
 
 def print_report(title: str, issues: list[str], note: str = "") -> None:
@@ -482,11 +577,18 @@ def print_report(title: str, issues: list[str], note: str = "") -> None:
         print(f"  {note}")
 
 
-def show_status(root: Path, gates: dict[str, Gate], plans: dict, attempts: dict) -> int:
+def show_status(root: Path, work_id: str, gates: dict[str, Gate], plans: dict, attempts: dict) -> int:
+    resources = readiness.Review.read(root, work_id)
     if not gates:
         print("判定記録がない")
+        if resources.record:
+            print(f"外部準備の確認者 {resources.record['reviewer']}")
+            phases = {entry["row"]["phase"] for entry in resources.record["resources"].values()}
+            for phase in sorted(phases):
+                print_report(phase, resources.summary(phase))
         return 0
     scope = next(iter(gates.values())).scope
+    decisions = IssueDecisions.read(root, work_id)
     for phase in scope:
         gate = gates.get(phase)
         counts = (
@@ -497,23 +599,30 @@ def show_status(root: Path, gates: dict[str, Gate], plans: dict, attempts: dict)
         if not gate:
             print_report(f"{phase} 未着手", counts)
             continue
-        issues = previous_issues(root, gates, scope, phase)
-        issues.extend(changed_files(root, gate.inputs, gate.documents, gate.evidence))
+        issues = previous_issues(root, gates, scope, phase, decisions)
+        issues.extend(review_problems(root, phase, gate, decisions))
         checked, target_problems = stored_target_checks(root, gates, phase)
         issues.extend(target_problems)
-        if phase == "release" and gate.status == "通過" and not gate.publication:
-            issues.append("旧記録の工程判定は通過。現在のリリース書で finish を実行し、公開可否を再確認する")
         status = "保留（再確認）" if issues else gate.status
         details = publication_details(gate, stale=bool(issues) or gate.restart_required) if phase == "release" else []
         if phase in TEST_SOURCES and phase not in plans:
             counts = ["初回記録なし"]
-        print_report(f"{phase} {status}  {gate.updated}", details + gate.issues + issues + counts, gate.note)
+        if gate.status == "保留" and not gate.issues and not issues:
+            action = "start" if gate.restart_required else "finish"
+            details.append(f"保留要因を解消した。{action} で再判定する")
+        details.extend(resources.summary(phase, legacy=gate.external_entry is None))
+        print_report(f"{phase} {status}  {display_datetime(gate.updated)}", details + gate.issues + issues + counts, gate.note)
+        relevant = (set(gate.linked_issues) | set(gate.document_issues) | gate.exclusion_decisions.keys()
+                    | gate.entry_decisions.keys() | gate.finish_decisions.keys() | decisions.scoped_ids(phase))
+        if relevant:
+            print(f"  課題 ID {', '.join(sorted(relevant))}")
         if gate.targets:
             print(f"  対象 ID {', '.join(gate.targets)}")
         for key, result in checked.items():
             print(f"  着手時の照合 {key} — {result}")
         for label, files in (
             ("入力", gate.inputs),
+            ("設計図・付表", gate.design_inputs or {}),
             ("文書", gate.documents),
             ("証跡", gate.evidence),
         ):
@@ -529,7 +638,8 @@ def journal_action(args, root, conn, gates):
     plans = journal.plans_for(conn, args.work_id)
     attempts = journal.attempts_for(conn, args.work_id)
     starting = args.command in {"test-begin", "test-run"}
-    if starting:
+    preparing = args.command == "test-prepare"
+    if starting or preparing:
         phase = args.phase
     else:
         run = journal.lookup(attempts, args.run_id)
@@ -550,26 +660,46 @@ def journal_action(args, root, conn, gates):
                 plans[run.phase],
                 TEST_SOURCES,
                 requires_rerun=args.interrupted,
+                work=args.work_id,
             )
         phase = run.phase
     # A downstream dependency can prevent the very first operation from being executed.
     gate = gates.get(phase)
     checked = {}
+    if preparing and args.interrupted:
+        return preparation.start(conn, root, args, plans, attempts, TEST_SOURCES, gate.mode if gate else "production")
     if gate and gate.status == "通過":
         raise ValueError(f"{phase} の再着手を start で確認する")
-    if not (starting and args.blocked):
+    if not ((starting and args.blocked) or (preparing and args.confirm_case)):
         if not gate or gate.restart_required:
             raise ValueError(f"{phase} の着手を start で確認する")
-        problems = previous_issues(root, gates, gate.scope, phase) + changed_files(
-            root, gate.inputs
-        )
+        decisions = IssueDecisions.read(root, args.work_id)
+        entry, problems = decisions.check(phase, gate, finish=False)
+        problems.extend(changed_decisions(gate.entry_decisions, entry, "start"))
+        problems.extend(previous_issues(root, gates, gate.scope, phase, decisions))
+        problems.extend(changed_files(root, gate.inputs, gate.design_inputs or {}))
         checked, target_problems = stored_target_checks(root, gates, phase)
         problems.extend(target_problems)
         if problems:
             raise ValueError("、".join(problems))
+    if preparing:
+        if not args.confirm_case:
+            resources = readiness.Review.read(root, args.work_id, conn)
+            if changes := resources.entry_changes(phase, gate.external_entry):
+                raise ValueError("、".join(changes))
+        return preparation.start(conn, root, args, plans, attempts, TEST_SOURCES, gate.mode if gate else "production")
     if starting:
-        target_inputs = {**gate.inputs, **upstream_documents(gates, phase)} if gate and not args.blocked else {}
-        return journal.begin(conn, root, args, plans, attempts, TEST_SOURCES, target_inputs, checked)
+        target_inputs = trial_sources(gates, phase) if gate and not args.blocked else {}
+        resources = None
+        if not args.blocked:
+            resources = readiness.Review.read(root, args.work_id, conn)
+            if changes := resources.entry_changes(phase, gate.external_entry):
+                raise ValueError("、".join(changes))
+        return journal.begin(conn, root, args, plans, attempts, TEST_SOURCES, target_inputs, checked, resources,
+                             mode=gate.mode if gate else "production")
+    changes = readiness.Review.read(root, args.work_id, conn).trial_changes(phase, run)
+    if changes:
+        raise ValueError("、".join(changes))
     return journal.rejudge(conn, root, args, run, plans, attempts, TEST_SOURCES)
 
 
@@ -583,6 +713,8 @@ def main() -> int:
         command.add_argument("--work-id", required=True)
     for command in (start, finish):
         command.add_argument("--phase", required=True, choices=PHASE_ORDERS["production"])
+        command.add_argument("--issue-id", action="append", default=[],
+                             help="この工程に関連付ける追加の課題 ID。複数指定可")
     start.add_argument("--mode", required=True, choices=PHASE_ORDERS)
     start.add_argument("--scope", required=True, help="作業範囲の工程 ID を順番にカンマ区切りで指定する")
     start.add_argument("--target-id", action="append", default=[])
@@ -593,6 +725,8 @@ def main() -> int:
     finish.add_argument("--review", required=True, choices=("confirmed", "pending"))
     finish.add_argument("--note", default="")
     journal.arguments(commands, tuple(TEST_SOURCES))
+    preparation.arguments(commands, tuple(TEST_SOURCES))
+    readiness.arguments(commands)
     args = parser.parse_args()
 
     root = Path.cwd()
@@ -600,6 +734,8 @@ def main() -> int:
     try:
         if not args.work_id.strip():
             raise ValueError("空欄以外の作業 ID を指定する")
+        if any(not ISSUE_ID.fullmatch(key) for key in getattr(args, "issue_id", [])):
+            raise ValueError("--issue-id には Q-001 形式の課題 ID を個別に指定する")
         if args.command in {"status", "test-report"}:
             if not database.is_file():
                 print("初回記録なし" if args.command == "test-report" else "判定記録がない")
@@ -609,11 +745,19 @@ def main() -> int:
                 plans = journal.plans_for(conn, args.work_id)
                 attempts = journal.attempts_for(conn, args.work_id) if plans else {}
                 if args.command == "test-report":
-                    print(journal.report(plans, attempts, args.phase))
+                    upstream = {}
+                    if acceptance.PHASE in plans and args.phase in (None, acceptance.PHASE):
+                        gates = load_gates(conn, args.work_id)
+                        if gate := gates.get(acceptance.PHASE):
+                            try:
+                                upstream = acceptance.source_items(root, trial_sources(gates, acceptance.PHASE), gate.mode)
+                            except (OSError, ValueError) as error:
+                                print(f"現在の条件原本は未照合。試行時の記録を表示する。{error}")
+                    print(journal.report(plans, attempts, args.phase, upstream=upstream))
                     return 0
-                return show_status(root, load_gates(conn, args.work_id), plans, attempts)
+                return show_status(root, args.work_id, load_gates(conn, args.work_id), plans, attempts)
 
-        if args.command != "start" and not database.is_file():
+        if args.command not in {"start", "readiness-review"} and not database.is_file():
             raise ValueError("工程の着手を start で確認する")
         database.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(database, timeout=15)) as conn:
@@ -625,21 +769,56 @@ def main() -> int:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 gates = load_gates(conn, args.work_id)
-                if args.command in journal.COMMANDS:
+                if args.command == "readiness-review":
+                    readiness.register(conn, root, args.work_id, args.inventory, args.reviewer, gates=gates)
+                    print("外部準備一覧と確認者・証跡の版を登録した")
+                    return 0
+                if args.command == "readiness-check":
+                    gate = gates.get(args.phase)
+                    if not gate or gate.restart_required or gate.status == "通過":
+                        raise ValueError(f"{args.phase} の着手を start で確認する")
+                    decisions = IssueDecisions.read(root, args.work_id)
+                    problems = previous_issues(root, gates, gate.scope, args.phase, decisions)
+                    entry, problems_now = decisions.check(args.phase, gate, finish=False)
+                    problems.extend(problems_now + changed_decisions(gate.entry_decisions, entry, "start"))
+                    resources = readiness.Review.read(root, args.work_id, conn)
+                    problems.extend(resources.entry_changes(args.phase, gate.external_entry))
+                    assessment = resources.assess(args.phase, "task", args.task_id)
+                    problems.extend(assessment.problems + changed_files(root, gate.inputs))
+                    if problems:
+                        raise ValueError("、".join(problems))
+                    print_report(f"{args.task_id} 着手可", assessment.details)
+                    return 0
+                if args.command in journal.COMMANDS or args.command == "test-prepare":
                     reply = journal_action(args, root, conn, gates)
                 else:
                     action = start_phase if args.command == "start" else finish_phase
                     decision = action(args, root, conn, gates)
+            if args.command == "test-prepare":
+                if isinstance(reply, journal.Attempt):
+                    print(f"{reply.name} {reply.phase}/{reply.case} 当初判定 {reply.original}")
+                    defects.project(root, reply.name)
+                    return 0
+                if not reply.result:
+                    print(f"{reply.name} {reply.phase}/{reply.group} 準備開始", flush=True)
+                    preparation.execute(conn, root, reply)
+                print(preparation.summary(reply))
+                defects.project(root, phase=args.phase)
+                return int(not reply.result["ok"])
             if args.command in journal.COMMANDS:
                 if isinstance(reply, journal.Attempt):
                     kind = "初回" if reply.start["ordinal"] == 1 else "再試験"
                     print(f"{reply.name} {reply.phase}/{reply.case} {kind}", flush=True)
                     if args.command == "test-run":
-                        return journal.execute_command(
+                        result = journal.execute_command(
                             conn, root, args.work_id, reply, TEST_SOURCES
                         )
+                        defects.project(root, reply.name)
+                        return result
                 else:
                     print(reply)
+                    if args.command in {"test-result", "test-rejudge"}:
+                        defects.project(root, args.run_id)
                 return 0
         print_report(f"{args.phase} {decision.status}", decision.details, decision.note)
         return int(decision.status == "保留")

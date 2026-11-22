@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "compass",
-  "version": "0.6.0",
+  "version": "0.8.0",
   "description": "プロジェクトにRDCの工程Skill、技術ガイド、テンプレート、検証・Excel出力を導入する。",
   "author": {
     "name": "t-ueda21"
@@ -9,6 +9,7 @@
   "repository": "https://github.com/t-ueda21/RuleDrivenCompass",
   "extensions": {
     "com.openai": {
+      "hooks": "./hooks/codex.json",
       "onboardingSkill": "./skills/compass-setup/SKILL.md",
       "interface": {
         "displayName": "Rule Driven Compass",

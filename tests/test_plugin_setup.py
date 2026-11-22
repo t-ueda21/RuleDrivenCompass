@@ -1,4 +1,5 @@
 import codecs
+import json
 import os
 import re
 import shutil
@@ -16,10 +17,12 @@ PACKAGE = ROOT / "scripts/package_compass.py"
 FRAMEWORK = SETUP.parents[1] / "assets/compass"
 
 
-def common_files(directory):
+def common_files(directory, *, ignore_source_cache=False):
     files = {}
     for path in directory.rglob("*"):
         if path.is_file():
+            if ignore_source_cache and ("__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}):
+                continue
             data = path.read_bytes()
             if path.suffix.lower() in {".md", ".py", ".json", ".yaml", ".yml"}:
                 data = data.replace(b"\r\n", b"\n")
@@ -42,10 +45,28 @@ class PluginSetupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
         return result
 
+    def test_upgrade_retires_only_the_distributed_blank_defect_template(self):
+        self.run_setup()
+        compass = self.project / ".compass"
+        old = compass / "documents/templates/defect-log.md"
+        template = old.with_name("unit-testing-defect-log.md").read_text(encoding="utf-8")
+        legacy = "\n".join(line for line in template.splitlines()
+                           if not line.startswith(("| 対象工程 |", "| 日時表記 |"))) + "\n"
+        legacy = legacy.replace("# 単体試験不具合管理表", "# 不具合管理表").replace("日時 |", "日時（UTC） |")
+        old.write_bytes(legacy.replace("\n", "\r\n").encode("utf-8"))
+        saved = compass / "records/defect-log.md"
+        saved.write_bytes(b"project observations")
+        self.run_setup("--update")
+        self.assertFalse(old.exists())
+        self.assertEqual(saved.read_bytes(), b"project observations")
+        old.write_bytes(b"edited local template")
+        self.run_setup("--update")
+        self.assertEqual(old.read_bytes(), b"edited local template")
+
     def test_fresh_install_matches_package_and_has_no_project_records(self):
         self.run_setup()
         actual = common_files(self.project / ".compass")
-        self.assertEqual(actual, common_files(SETUP.parents[1] / "assets/compass"))
+        self.assertEqual(actual, common_files(SETUP.parents[1] / "assets/compass", ignore_source_cache=True))
         subprocess.run([sys.executable, str(PACKAGE), "--check"], cwd=ROOT, check=True, capture_output=True)
         self.assertIn("guide/python/README.md", actual)
         self.assertIn("workflow/phase/investigation/references/cost-estimate.xlsx", actual)
@@ -150,6 +171,14 @@ class PackagingTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
         return result
+
+    def test_package_rejects_a_missing_codex_stop_hook(self):
+        manifest_path = self.repo / "plugins/compass/plugin.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        manifest["extensions"]["com.openai"]["hooks"] = "./hooks/missing.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        result = self.package("--check", success=False)
+        self.assertIn("hook", result.stderr)
 
     def test_package_uses_canonical_assets_without_a_root_installation(self):
         asset = self.framework / "guide/new-tool/example.bin"

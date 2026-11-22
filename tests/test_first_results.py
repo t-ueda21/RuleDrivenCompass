@@ -1,5 +1,7 @@
 """Regression checks for RDC's first-attempt policy through the public gate CLI."""
 
+import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -9,6 +11,8 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,11 +21,41 @@ GATE = FRAMEWORK / "documents/scripts/check_phase_gate.py"
 PHASES = FRAMEWORK / "workflow/phase"
 PHASE = "integration-testing"
 GENERATED = ("実行結果（必須）", "初回・最終結果（必須）", "判定集計（必須）")
+PRECONDITIONS = "- 在庫DBに接続済み<br>- 商品Aの在庫は0件"
+STEPS = "1. 在庫画面を開く<br>2. 手順Aで fixtures/zero.csv の数量0を登録する"
+EXPECTED = "- 数量0を保存<br>- 監査行を1件記録"
+LEGACY_HEADERS = ["ケース ID・項目名", "基本設計の契約 ID・項目名", "接続した要素・境界",
+                  "前提・データ・呼び出し条件", "試験手順・コードの参照先", "期待する応答・状態変化"]
+LEGACY_VALUES = ["C1", "T1", "在庫", "在庫0、old.csv。準備と投入の区分は記録なし", "旧取込を実行", "数量を保存"]
+
+
+def legacy_case_table():
+    return "\n".join("| " + " | ".join(row) + " |" for row in (
+        LEGACY_HEADERS, ["---"] * len(LEGACY_HEADERS), LEGACY_VALUES,
+    ))
 
 
 def sections(text):
     parts = re.split(r"^## (.+)$", text, flags=re.MULTILINE)
     return dict(zip(parts[1::2], parts[2::2]))
+
+
+def stock_observations():
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("CREATE TABLE stock(qty INTEGER); CREATE TABLE audit(qty INTEGER);"
+                         "CREATE TRIGGER record_insert AFTER INSERT ON stock "
+                         "BEGIN INSERT INTO audit VALUES (new.qty); END; INSERT INTO stock VALUES (0);")
+        quantity, = db.execute("SELECT qty FROM stock").fetchone()
+        count, = db.execute("SELECT count(*) FROM audit").fetchone()
+    if (quantity, count) != (0, 1):
+        raise AssertionError((quantity, count))
+    return f"数量0を保存 → 在庫DBの数量{quantity}\n監査行を1件記録 → 監査表に{count}件"
+
+
+def table_records(body):
+    rows = [[v.strip() for v in line.strip("|").split("|")]
+            for line in body.splitlines() if line.startswith("|")]
+    return [dict(zip(rows[0], row, strict=True)) for row in rows[2:]]
 
 
 class FirstResultTests(unittest.TestCase):
@@ -50,7 +84,9 @@ class FirstResultTests(unittest.TestCase):
             out.extend(rows[:2])
             cols = [v.strip() for v in rows[0].strip("|").split("|")]
             if title == "試験ケース（必須）":
-                data = [[case, "T1", "在庫", "入力0", "手順A", "数量0を保存"] for case in cases]
+                data = [[case, "T1", "在庫", PRECONDITIONS, STEPS, EXPECTED] for case in cases]
+            elif phase == "system-testing" and title == "判定根拠（必須）":
+                data = [["T1", "在庫", EXPECTED, "spec.md"]]
             elif title in ("試験範囲と完了判定（必須）", "対象範囲の判定（必須）"):
                 data = [
                     ["T1", f"{cases[0]} / {final_run or 'RUN-OLD'}", "合格", "在庫DBを照合", "合格"]
@@ -67,6 +103,8 @@ class FirstResultTests(unittest.TestCase):
         return doc
 
     def call(self, *args, work="W", expected=0):
+        if args[0] == "start":
+            args = (*args, "--no-external")
         p = subprocess.run(
             ["uv", "run", str(GATE), args[0], "--work-id", work, *map(str, args[1:])],
             cwd=self.root,
@@ -145,8 +183,23 @@ class FirstResultTests(unittest.TestCase):
             expected=expected,
         )
 
+    def defect(self, action, run, *options):
+        result = subprocess.run(
+            ["uv", "run", str(GATE.with_name("defect_tracking.py")), action, "--work-id", "W",
+             "--id", run.replace("RUN-", "D-"), *options], cwd=self.root, capture_output=True,
+            encoding="utf-8", timeout=45, env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def report(self, phase=PHASE):
         return self.call("test-report", "--phase", phase)[1]
+
+    def check_document(self):
+        return subprocess.run(
+            ["uv", "run", str(GATE.with_name("check_document.py")), PHASE, self.doc.name],
+            cwd=self.root, capture_output=True, encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
+        )
 
     def test_failed_procedure_then_repair_after_sweep(self):
         self.start()
@@ -169,6 +222,9 @@ class FirstResultTests(unittest.TestCase):
         self.assertIn(f"| C1 | {a} | 判定不能 | {retry} | 合格 | 再試験 |", report)
         self.assertIn("CSV名の誤記で停止", report)
         self.assertIn("手順Bに修正", report)
+        runs = {r["実行 ID"]: r for r in table_records(sections(report)[GENERATED[0]])}
+        self.assertEqual(runs[a]["手順"], STEPS)
+        self.assertEqual(runs[retry]["手順"], STEPS.replace("手順A", "手順B"))
         self.assertIn("| 初回 | 2 | 1 | 0 | 1 | 0 | 0 | 0 |", report)
         self.assertIn("| 最終 | 2 | 2 | 0 | 0 | 0 | 0 | 0 |", report)
         copies = list((self.root / ".compass/records/test-evidence").rglob("*"))
@@ -207,8 +263,11 @@ class FirstResultTests(unittest.TestCase):
         first = self.begin("C1")
         self.result(first, "不合格", "期待0、観測1")
         self.result(self.begin("C2"))
+        self.defect("diagnose", first, "--category", "製品実装", "--cause", "在庫の初期値が1", "--evidence", "run.log")
+        self.defect("fix", first, "--change", "在庫の初期値を0へ修正", "--version", "v1", "--evidence", "run.log")
         last = self.begin("C1", extra=("--reason", "初期値を修正"))
         self.result(last)
+        self.defect("resolve", first, "--retest", last)
         tables = sections(self.report())
         self.document(PHASE, ["C1", "C2"], tables, last)
         self.finish()
@@ -353,6 +412,8 @@ class FirstResultTests(unittest.TestCase):
                     work=work,
                 )[1]
                 run = re.search(r"RUN-\d+", out).group()
+                actual = stock_observations() if phase == "system-testing" else "数量0"
+                (self.root / "run.log").write_text(actual, encoding="utf-8")
                 self.call(
                     "test-result",
                     "--run-id",
@@ -360,13 +421,24 @@ class FirstResultTests(unittest.TestCase):
                     "--outcome",
                     "合格",
                     "--actual",
-                    "数量0",
+                    actual,
                     "--evidence",
                     "run.log",
                     work=work,
                 )
                 text = self.call("test-report", "--phase", phase, work=work)[1]
                 self.assertIn("| 初回 | 1 | 1 | 0 | 0 | 0 | 0 | 0 |", text)
+                case = table_records(sections(doc.read_text(encoding="utf-8"))["試験ケース（必須）"])[0]
+                attempt = table_records(sections(text)[GENERATED[0]])[0]
+                for row in (case, attempt):
+                    self.assertEqual([row.get(name) for name in ("前提", "手順", "期待結果")],
+                                     [PRECONDITIONS, STEPS, EXPECTED])
+                    self.assertFalse(any("入力" in header for header in row), row)
+                    self.assertEqual([name for name, value in row.items() if "fixtures/zero.csv" in value], ["手順"])
+                self.assertIn("T1", attempt["対応仕様・対象・照合根拠"])
+                self.assertIn("在庫", attempt["対応仕様・対象・照合根拠"])
+                self.assertIn("spec.md", attempt["対応仕様・対象・照合根拠"])
+                self.assertEqual(attempt["実際の操作"], "操作1")
                 doc = self.document(phase, ["ONLY"], sections(text), run)
                 self.call(
                     "finish",
@@ -380,6 +452,193 @@ class FirstResultTests(unittest.TestCase):
                     "confirmed",
                     work=work,
                 )
+
+    def test_case_format_rejects_unstructured_lists_in_plan_document_and_finish(self):
+        self.start()
+        self.document(PHASE, ["C1"])
+        valid = self.doc.read_text(encoding="utf-8")
+        defects = [
+            ("前提", PRECONDITIONS, "在庫DBに接続済み"),
+            ("前提", PRECONDITIONS, "- 在庫DBに接続済み<br>- "),
+            ("手順", STEPS, "- 在庫画面を開く"),
+            ("手順", STEPS, "1. 在庫画面を開く<br>3. 数量0を登録する"),
+            ("手順", STEPS, "2. 在庫画面を開く"),
+            ("手順", STEPS, "1. 在庫画面を開く 2. 数量0を登録する"),
+            ("期待結果", EXPECTED, "- 数量0を保存<br>監査行を1件記録"),
+            ("期待結果", EXPECTED, "- TODO"),
+        ]
+        for field, old, new in defects:
+            with self.subTest(field=field, new=new):
+                self.doc.write_text(valid.replace(old, new, 1), encoding="utf-8")
+                self.assertIn(field, self.plan(expected=1)[1])
+        self.doc.write_text(valid, encoding="utf-8")
+        self.plan()
+        run = self.begin("C1")
+        self.result(run)
+        generated = sections(self.report())
+        self.document(PHASE, ["C1"], generated, run)
+        self.finish()
+        for field, old, new in defects:
+            with self.subTest(run=run, field=field, new=new):
+                changed = {**generated, GENERATED[0]: generated[GENERATED[0]].replace(old, new, 1)}
+                self.document(PHASE, ["C1"], changed, run)
+                checked = self.check_document()
+                self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+                self.assertIn(field, checked.stderr)
+                self.assertIn(field, self.finish(expected=1)[1])
+
+    def test_case_format_excel_has_line_breaks_in_case_and_run_cells(self):
+        self.start()
+        self.document(PHASE, ["C1"])
+        case_title = "試験ケース（必須）"
+        body = sections(self.doc.read_text(encoding="utf-8"))[case_title]
+        literal = "区分 `2. A\\|B<br>C`"
+        case = {case_title: body.replace(STEPS, STEPS.replace("数量0", literal))}
+        self.document(PHASE, ["C1"], case)
+        self.plan()
+        run = self.begin("C1")
+        self.result(run)
+        self.document(PHASE, ["C1"], {**sections(self.report()), **case}, run)
+        self.finish()
+        (self.root / ".compass/README.md").write_text("# Compass\n", encoding="utf-8")
+        exported = subprocess.run(
+            ["uv", "run", str(GATE.with_name("export_excel.py")), self.doc.name, "-o", "試験票.xlsx"],
+            cwd=self.root, capture_output=True, encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
+        )
+        self.assertEqual(exported.returncode, 0, exported.stdout + exported.stderr)
+        rows = []
+        with ZipFile(self.root / "books/試験票.xlsx") as book:
+            for name in book.namelist():
+                if name.startswith("xl/worksheets/") and name.endswith(".xml"):
+                    for row in ElementTree.fromstring(book.read(name)).findall(".//{*}row"):
+                        rows.append(["".join(cell.itertext()) for cell in row])
+        expected_steps = STEPS.replace("<br>", "\n").replace("数量0", "区分 2. A|B<br>C")
+        for key in ("C1", run):
+            matching = [row for row in rows if row[0] == key and expected_steps in row]
+            self.assertEqual(len(matching), 1, key)
+            for field in (PRECONDITIONS, EXPECTED):
+                self.assertIn(field.replace("<br>", "\n"), matching[0])
+
+    def test_new_plan_and_its_retries_require_numbered_three_column_cases(self):
+        self.start()
+        self.document(PHASE, ["C1"], {"試験ケース（必須）": legacy_case_table()})
+        error = self.plan(expected=1)[1]
+        for term in ("前提", "手順", "期待結果", "入力", "移行"):
+            self.assertIn(term, error)
+        self.assertIn("初回記録なし", self.report())
+        self.document(PHASE, ["C1"])
+        self.plan()
+        self.result(self.begin("C1"))
+        self.document(PHASE, ["C1"], {"試験ケース（必須）": legacy_case_table()})
+        for options in ((), ("--blocked",)):
+            with self.subTest(options=options):
+                error = self.begin("C1", version="v2", extra=("--reason", "仕様を再確認", *options), expected=1)
+                self.assertIn("移行", error)
+        self.assertEqual(len(table_records(sections(self.report())[GENERATED[0]])), 1)
+
+    def test_blocked_retry_uses_current_case_or_stops_before_allocating_a_run(self):
+        self.start()
+        other = self.document(PHASE, ["C2"]).rename(self.root / "other-cases.md")
+        self.document(PHASE, ["C1"])
+        self.plan(self.doc, other)
+        original = self.doc.read_text(encoding="utf-8")
+        self.doc.unlink()
+        other.unlink()
+        first = self.begin("C1", extra=("--blocked",))
+        self.result(first, "実施不能", "開始前に試験環境が停止")
+        self.result(self.begin("C2", extra=("--blocked",)), "実施不能", "別環境も停止")
+        revised = (original.replace("商品Aの在庫は0件", "商品Aの在庫は3件")
+                   .replace("fixtures/zero.csv", "fixtures/revised.csv").replace("数量0を保存", "数量3を保存"))
+        self.doc.write_text(revised, encoding="utf-8")
+        options = ("--blocked", "--reason", "改訂した手順で試験環境を再確認")
+        second = self.begin("C1", version="v2", extra=options)
+        self.result(second, "実施不能", "接続先が保守中")
+        runs = table_records(sections(self.report().split("# integration-testing  other-cases.md")[0])[GENERATED[0]])
+        self.assertEqual([row["実行 ID"] for row in runs], [first, second])
+        self.assertEqual(runs[0]["手順"], STEPS)
+        self.assertEqual(runs[1]["手順"], STEPS.replace("fixtures/zero.csv", "fixtures/revised.csv"))
+        self.assertEqual(runs[1]["前提"], PRECONDITIONS.replace("商品Aの在庫は0件", "商品Aの在庫は3件"))
+        self.assertEqual(runs[1]["期待結果"], EXPECTED.replace("数量0を保存", "数量3を保存"))
+        self.assertEqual(runs[1]["判定"], "実施不能")
+        self.doc.unlink()
+        error = self.begin("C1", version="v3", extra=options, expected=1)
+        self.assertIn(self.doc.name, error)
+        self.assertEqual(len(re.findall(r"^\| RUN-\d+ \|", self.report(), re.MULTILINE)), 3)
+
+    def test_case_format_accepts_existing_plan_and_original_combined_run_only_for_old_trials(self):
+        self.start()
+        self.document(PHASE, ["C1"])
+        old_case = legacy_case_table()
+        case_section = "試験ケース（必須）"
+        self.document(PHASE, ["C1"], {case_section: old_case})
+        # Simulate an unfinished pre-upgrade attempt with its original case, timestamp and source snapshot.
+        saved = {"batch": [PHASE], "version": "v1",
+                 "baseline": {"build.txt": hashlib.sha256(b"v1").hexdigest()},
+                 "cases": {"C1": {"document": self.doc.name, "fields": dict(zip(LEGACY_HEADERS, LEGACY_VALUES))}}}
+        database = self.root / ".compass/records/phase-gates.sqlite3"
+        with sqlite3.connect(database) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS test_plans(work_id TEXT, phase TEXT, data TEXT NOT NULL, "
+                         "PRIMARY KEY(work_id, phase))")
+            conn.execute("INSERT INTO test_plans VALUES (?,?,?)", ("W", PHASE, json.dumps(saved, ensure_ascii=False)))
+            conn.execute("CREATE TABLE IF NOT EXISTS test_attempts(id INTEGER PRIMARY KEY, work_id TEXT, phase TEXT, "
+                         "case_id TEXT, data TEXT NOT NULL)")
+            gate = json.loads(conn.execute("SELECT value FROM phase_gates WHERE work_id='W' AND phase=?", (PHASE,)).fetchone()[0])
+            original = {"at": "2025-05-01T09:00:00+00:00", "version": "v1", "operation": "旧取込を実行",
+                        "reason": "", "blocked": False, "case": saved["cases"]["C1"], "command": None, "ordinal": 1,
+                        "baseline": {**saved["baseline"], **gate["inputs"]}, "target_inputs": list(gate["inputs"]),
+                        "target_check": gate["target_checks"]["T1"]}
+            conn.execute("INSERT INTO test_attempts VALUES (1,'W',?,'C1',?)", (PHASE, json.dumps(original, ensure_ascii=False)))
+        conn.close()
+        self.plan()
+        first = "RUN-000001"
+        pending = self.report()
+        self.assertIn("2025/05/01 18:00", pending)
+        self.assertIn(f"| C1 | {first} | 実行中 |", pending)
+        self.assertIn(first, self.begin("C1", expected=1))
+        self.result(first)
+        report = sections(self.report())
+        run = table_records(report[GENERATED[0]])[0]
+        self.assertTrue(all(name in run for name in ("前提", "手順", "期待結果")), run)
+        self.assertIn("旧書式", " ".join(run.values()))
+        for value in LEGACY_VALUES:
+            self.assertIn(value, " ".join(run.values()))
+        self.document(PHASE, ["C1"], {**report, case_section: old_case}, first)
+        self.finish()
+        # Verify the same pre-upgrade ten-column report can still be submitted byte for byte.
+        merged = " ／ ".join(f"{header}={value}" for header, value in zip(LEGACY_HEADERS[1:], LEGACY_VALUES[1:]))
+        merged += " ／ 対象ID照合=" + original["target_check"]
+        old_columns = ["実行 ID", "ケース ID・項目名", "実施日時", "対象版・環境", "試行時の入力・手順・期待結果",
+                       "実際の操作", "実際の結果", "判定", "ログ・証跡の参照先", "原因・修正・再判定（該当時）"]
+        old_row = [merged if header == "試行時の入力・手順・期待結果" else run[header] for header in old_columns]
+        old_row[old_columns.index("実施日時")] = original["at"]
+        combined = "\n".join("| " + " | ".join(row) + " |" for row in (old_columns, ["---"] * 10, old_row))
+        self.document(PHASE, ["C1"], {**report, case_section: old_case, GENERATED[0]: combined}, first)
+        self.finish()
+        self.doc.write_text(self.doc.read_text(encoding="utf-8").replace(merged, "省略"), encoding="utf-8")
+        self.assertIn("試験台帳", self.finish(expected=1)[1])
+        self.document(PHASE, ["C1"])
+        self.start()
+        last = self.begin("C1", extra=("--reason", "入力ファイルを含む手順を確定"))
+        self.result(last)
+        mixed = sections(self.report())
+        records = table_records(mixed[GENERATED[0]])
+        self.assertEqual(records[1]["手順"], STEPS)
+        self.assertIn("old.csv", " ".join(records[0].values()))
+        self.document(PHASE, ["C1"], mixed, last)
+        self.finish()
+        with sqlite3.connect(database) as conn:
+            recent = json.loads(conn.execute("SELECT data FROM test_attempts WHERE id=2").fetchone()[0])
+        conn.close()
+        recent_merged = " ／ ".join(f"{k}={v}" for k, v in recent["case"]["fields"].items() if k != LEGACY_HEADERS[0])
+        recent_merged += " ／ 対象ID照合=" + recent["target_check"]
+        last_row = [recent_merged if h == "試行時の入力・手順・期待結果" else records[1][h] for h in old_columns]
+        combined += "\n| " + " | ".join(last_row) + " |"
+        self.document(PHASE, ["C1"], {**mixed, GENERATED[0]: combined}, last)
+        checked = self.check_document()
+        self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+        self.assertIn("実行結果", checked.stderr)
+        self.assertIn("実行結果", self.finish(expected=1)[1])
 
     def test_old_ledger_stays_readable_without_inventing_a_first_result(self):
         path = self.root / ".compass/records/phase-gates.sqlite3"
@@ -426,7 +685,10 @@ class FirstResultTests(unittest.TestCase):
         success = [sys.executable, "-c", "print('output from | actual test')"]
         execute("C1", success, "--reason", "呼出名を修正", expected=1)
         execute("C2", success)
+        self.defect("diagnose", first, "--category", "環境・依存先", "--cause", "ランナー名の誤記", "--evidence", "run.log")
+        self.defect("fix", first, "--change", "実在するランナーを指定", "--version", "v1", "--evidence", "run.log")
         last = re.search(r"RUN-\d+", execute("C1", success, "--reason", "呼出名を修正")).group()
+        self.defect("resolve", first, "--retest", last)
         report = self.report()
         self.assertIn(f"| C1 | {first} | 判定不能 | {last} | 合格 | 再試験 |", report)
         logs = [
@@ -556,6 +818,8 @@ class FirstResultTests(unittest.TestCase):
         failed = self.begin("C1")
         self.result(failed, "不合格", "期待0、実測1")
         self.result(self.begin("C2"))
+        self.defect("accept", failed, "--reason", "限定運用中に件数を手動照合", "--approver", "在庫担当者",
+                    "--impact", "在庫数が1件多くなる", "--evidence", "run.log")
         self.document(PHASE, ["C1", "C2"], sections(self.report()), failed)
         self.finish(expected=1)
         original = self.doc.read_text(encoding="utf-8")

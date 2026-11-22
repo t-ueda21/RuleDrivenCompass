@@ -1,6 +1,6 @@
 # Rule Driven Compass
 
-Rule Driven Compass（RDC）は、CodexとClaude Codeで同じ開発工程・検証・報告手順を利用するためのプラグイン。対象プロジェクトに `.compass/` を配置し、共通の対話・判断原則と、作業前・9工程・画面試作・目的確認・課題管理・作業後の14 Skill、技術ガイド、確認基準、テンプレート、コスト試算表、フェーズゲート、Excel出力を提供する。
+Rule Driven Compass（RDC）は、CodexとClaude Codeで開発工程・検証・報告の手順を共用するプラグイン。対象プロジェクトの `.compass/` に、9工程とその補助を含む17個のワークフローSkill、技術ガイド、設計・試験テンプレート、フェーズゲート、Excel出力を配置する。
 
 ## インストール
 
@@ -17,13 +17,16 @@ Rule Driven Compass（RDC）は、CodexとClaude Codeで同じ開発工程・検
 
 1. 導入先のプロジェクトを開き、Codexでは `$compass:compass-setup`、Claude Codeでは `/compass:compass-setup` を実行する。セットアップにはPython 3.10以上または `uv` を使う。
 2. 通常の依頼では `AGENTS.md` から `.compass/README.md` を参照する。Claude Codeでは既存のプロジェクト指示ファイルが優先される場合がある。セットアップは対象プロジェクトの既存の `CLAUDE.md`、`.claude/CLAUDE.md`、`CLAUDE.local.md` の順で最初の1ファイルに、必要に応じて `AGENTS.md` の参照を追記する。上位ディレクトリの指示やクライアント設定を使う場合も、`/compass:compass-workflow` からRDCを直接利用できる。[Claude Codeの指示ファイル仕様](https://code.claude.com/docs/en/memory#when-claude-code-reads-agentsmd)
-3. 課題台帳は最初の確認時、工程判定の台帳は最初の工程着手時に、導入先の `.compass/records/` に生成する。設計書・試験書・課題管理表などのExcel成果物は導入先の **`books/`** に保存し、初回出力時にフォルダを作成する。実行例は導入先の `.compass/documents/README.md` から参照する。
+3. 初めて未決事項を登録した時点で課題台帳、工程着手時に工程判定の台帳を `.compass/records/` に生成する。顧客の回答と開発側の反映を同じ課題 ID で追跡する。内部用・顧客用のExcelは必要時に `books/` に出力する。[課題管理の手順](plugins/compass/skills/compass-setup/assets/compass/workflow/issue-tracking/SKILL.md)
+4. Codexの通常チャットは、信頼済みの終了時フックで推奨の欠落を検出する。最終回答を表示前に検査する場合は、導入先の `.compass/workflow/scripts/run_codex.py` を使う。[報告・検査の利用方法](plugins/compass/skills/compass-setup/assets/compass/workflow/postflight/references/reporting.md)
 
 再セットアップは既存の案件記録とプロジェクト指示を保持する。共通ファイルの同じパスに異なる内容がある場合は差分を確認し、配布版へ更新するときにセットアップスクリプトへ `--update` を指定する。
 
 単体・結合・総合試験では、試験計画を固定して初回の操作から記録し、全ケースを一巡した後に修正・再試験する。試験書と完了報告には、初回と最終の件数、手順エラー・実施不能・再判定の根拠も表示する。[試験記録の手順](plugins/compass/skills/compass-setup/assets/compass/documents/test-history.md)
 
 独自書式の試験対象IDは、原資料の宣言または確認者が記録した対応表で照合する。リリース時は工程レビューと公開可否を表示し、公開不可・保留の場合は配布への引き渡しを止める。[工程ゲートの使い方](plugins/compass/skills/compass-setup/assets/compass/documents/phase-gates.md)
+
+設計図・DB付表、外部サービスと実機の準備判定、試験の3列書式・工程別不具合管理表・日本時間による帳票の日時表記は、導入先と同じ[文書手順の目次](plugins/compass/skills/compass-setup/assets/compass/documents/README.md)から確認できる。
 
 ## RDC本体の開発
 

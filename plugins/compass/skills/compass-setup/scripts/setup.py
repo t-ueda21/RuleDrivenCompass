@@ -22,6 +22,8 @@ FRAMEWORK = Path(__file__).resolve().parents[1] / "assets" / "compass"
 TEXT_SUFFIXES = {".md", ".py", ".json", ".yaml", ".yml"}
 BEGIN = "<!-- COMPASS-PLUGIN:START -->"
 END = "<!-- COMPASS-PLUGIN:END -->"
+# Only the unmodified, formerly distributed blank template can be retired on upgrade.
+OLD_DEFECT_TEMPLATE_SHA256 = "ac7b7357548dea8234b5622f15a9d5dfe2d4721eb4f96c2e8a7bf68a04dbd19a"
 INSTRUCTION = (
     "依頼ごとに、作業を開始する前に必ず [`.compass/README.md`](.compass/README.md) を読み、"
     "案内されたワークフローの README と該当する Skill を参照する。"
@@ -130,7 +132,7 @@ def write_atomic(path: Path, data: bytes) -> None:
 
 def install(root: Path, update: bool) -> tuple[int, int]:
     files = project_files(root)
-    changes: dict[Path, tuple[bytes | None, bytes]] = {}
+    changes: dict[Path, tuple[bytes | None, bytes | None]] = {}
     conflicts = []
     for path, data in files.items():
         original = read_existing(path)
@@ -145,6 +147,13 @@ def install(root: Path, update: bool) -> tuple[int, int]:
         changes[path] = (original, data)
     if conflicts:
         raise ValueError("配布版と内容が異なる。更新する場合は --update を指定する。\n" + "\n".join(conflicts))
+
+    if update:
+        legacy = root / ".compass/documents/templates/defect-log.md"
+        if legacy.resolve() == legacy and legacy.is_file():
+            data = legacy.read_bytes()
+            if hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest() == OLD_DEFECT_TEMPLATE_SHA256:
+                changes[legacy] = (data, None)
 
     agents = (root / "AGENTS.md").resolve()
     instructions = {agents: ""}
@@ -169,7 +178,10 @@ def install(root: Path, update: bool) -> tuple[int, int]:
         for path, (original, data) in changes.items():
             if read_existing(path) != original:
                 raise ValueError(f"セットアップ中に変更された。{path}")
-            write_atomic(path, data)
+            if data is None:
+                path.unlink()
+            else:
+                write_atomic(path, data)
             applied.append(path)
     except (OSError, ValueError):
         for path in reversed(applied):

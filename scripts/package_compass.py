@@ -75,6 +75,34 @@ def check_zip(path: Path, files: dict[str, bytes]) -> None:
                 raise ValueError(f"配布物を再作成する。{name}")
 
 
+def check_plugin_entries(manifest: dict, files: dict[str, bytes]) -> None:
+    hook_ref = manifest.get("extensions", {}).get("com.openai", {}).get("hooks")
+    if not isinstance(hook_ref, str) or not hook_ref.startswith("./"):
+        raise ValueError("plugin.json の Codex hooks 参照を確認する")
+    hook_path = (PLUGIN / hook_ref).resolve()
+    if not hook_path.is_relative_to(PLUGIN) or not hook_path.is_file():
+        raise ValueError(f"Codex hook 設定が配布元にない。{hook_ref}")
+    groups = json.loads(hook_path.read_bytes()).get("hooks", {}).get("Stop", [])
+    commands = [hook.get("command", "") for group in groups for hook in group.get("hooks", [])
+                if hook.get("type") == "command"]
+    if (not any("check_postflight.py" in command for command in commands)
+            or not (PLUGIN / "hooks/check_postflight.py").is_file()):
+        raise ValueError("Codex Stop hook の報告検査スクリプトを確認する")
+    for name in ("documents/scripts/issue_log.py", "documents/scripts/gate_snapshot.py",
+                 "workflow/postflight/scripts/report.py", "workflow/postflight/references/report.schema.json",
+                 "workflow/scripts/run_codex.py", "documents/scripts/design_files.py", "documents/scripts/excel_figures.py",
+                 "documents/scripts/readiness.py", "documents/scripts/defect_tracking.py", "documents/scripts/rdc_dates.py",
+                 "documents/scripts/acceptance.py", "documents/scripts/test_preparation.py",
+                 "documents/templates/unit-testing-defect-log.md", "documents/templates/integration-testing-defect-log.md",
+                 "documents/templates/system-testing-defect-log.md",
+                 "workflow/phase/detailed-design/references/database-design-template.md",
+                 "workflow/phase/unit-testing/unit-defects/SKILL.md",
+                 "workflow/phase/integration-testing/integration-defects/SKILL.md",
+                 "workflow/phase/system-testing/system-defects/SKILL.md"):
+        if name not in files:
+            raise ValueError(f"ワークフローの配布対象がない。{name}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="共通ファイルとプラグインの版を確認する。--dist 併用時は既存の ZIP も照合する")
@@ -87,6 +115,7 @@ def main() -> int:
         claude = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_bytes())
         if (manifest["name"], version) != (claude["name"], claude["version"]):
             raise ValueError("Codex と Claude Code のプラグイン名・版が一致しない")
+        check_plugin_entries(manifest, files)
         print(f"RDC {version} の共通ファイル {len(files)} 件を確認")
 
         if args.dist:

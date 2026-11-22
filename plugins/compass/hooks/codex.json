@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -S -B \"${PLUGIN_ROOT}/hooks/check_postflight.py\"",
+            "commandWindows": "uv run --no-config --no-project --isolated --offline --no-python-downloads --python \">=3.10\" python -I -S -B \"%PLUGIN_ROOT%/hooks/check_postflight.py\"",
+            "timeout": 15,
+            "statusMessage": "RDC の作業報告を確認中"
+          }
+        ]
+      }
+    ]
+  }
+}

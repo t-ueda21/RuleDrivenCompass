@@ -20,4 +20,4 @@ description: Use when designing classifications or decision criteria, reviewing 
 
 ## 記録
 
-人間に質問した時点で[課題管理 Skill](../issue-tracking/SKILL.md)に従い、導入先の `.compass/records/issue-log.md` に登録する。回答・決定・反映結果まで同じ課題IDで記録する。AIが選んだ重要な方法や値については、該当工程の既存成果物に、対応する目的・理由、参照資料、選択根拠、検証結果・未確認事項を記録する。成果物を作成しない相談では回答に残す。
+後工程に影響する未決事項を見つけた時点で[課題管理 Skill](../issue-tracking/SKILL.md)の台帳を確認し、同じ作業・課題 ID で質問、回答、決定、反映を追跡する。事実は根拠資料で検証し、委任された技術判断は開発側が理由を記録する。顧客の業務ルールや合意済みの条件が変わる場合は権限者に確認する。通常の技術選択と理由は該当する設計書に残す。

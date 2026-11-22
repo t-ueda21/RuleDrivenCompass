@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["完了", "回答", "相談", "確認待ち", "進行中", "保留", "失敗"],
+      "description": "依頼範囲の現在の状態。登録済みの工程や課題が残る作業は進行中または保留。"
+    },
+    "result": {"type": "string", "description": "依頼への回答、成果物、完了した内容と残作業。"},
+    "verification": {"type": "string", "description": "実行した検証と観測結果。該当しないときは「なし」。"},
+    "unperformed": {"type": "string", "description": "未実施の検証と理由。該当なしは「なし」。明示的な範囲外のみの場合は「対象外（理由）」。"},
+    "unknowns": {"type": "string", "description": "完了条件に関係する未確認事項。該当なしは「なし」。明示的な範囲外のみの場合は「対象外（理由）」。"},
+    "next_action": {"type": "string", "description": "対象と具体的な操作を一件、一行で指定。今回の未完了課題なら課題 ID を含める。状態が「完了」なら値は「追加作業なし」。回答・相談も依頼範囲が完了し、残作業がない場合に限りこの値を使える。"}
+  },
+  "required": ["status", "result", "verification", "unperformed", "unknowns", "next_action"],
+  "additionalProperties": false
+}

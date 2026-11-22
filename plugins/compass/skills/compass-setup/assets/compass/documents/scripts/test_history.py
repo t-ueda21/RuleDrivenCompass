@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -11,36 +13,35 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import acceptance
+import readiness
+import test_preparation as preparation
+from rdc_dates import display_datetime
 from check_document import (
+    CASE,
+    CASE_SECTION,
+    LEGACY_CASE_CONTENT,
+    LEGACY_RUN_COLUMNS,
     PHASE_DIR,
+    RUN_COLUMNS,
+    RUN_SECTION,
+    TEST_CONTENT,
     TEST_OUTCOMES,
     cell_error,
     check_table,
     digest,
     item_id,
+    legacy_test_headers,
     read_sections,
     section_rows,
     table_rows,
+    trial_list_error,
+    visible_text,
 )
 
 
-CASE = "ケース ID・項目名"
-CASE_SECTION = "試験ケース（必須）"
-RUN_SECTION = "実行結果（必須）"
 SUMMARY_SECTION = "初回・最終結果（必須）"
 COUNT_SECTION = "判定集計（必須）"
-RUN_COLUMNS = (
-    "実行 ID",
-    CASE,
-    "実施日時",
-    "対象版・環境",
-    "試行時の入力・手順・期待結果",
-    "実際の操作",
-    "実際の結果",
-    "判定",
-    "ログ・証跡の参照先",
-    "原因・修正・再判定（該当時）",
-)
 SUMMARY_COLUMNS = (CASE, "初回の実行 ID", "初回判定", "最終の実行 ID", "最終判定", "判定区分")
 COUNT_COLUMNS = ("区分", "計画数", *TEST_OUTCOMES, "未着手", "実行中")
 COMMANDS = ("test-plan", "test-begin", "test-run", "test-result", "test-rejudge", "test-report")
@@ -49,6 +50,8 @@ COMMANDS = ("test-plan", "test-begin", "test-run", "test-result", "test-rejudge"
 def arguments(commands, phases):
     plan = commands.add_parser("test-plan", help="一巡する全ケース・対象版・条件を事前登録する")
     plan.add_argument("--document", required=True, action="append", type=Path)
+    plan.add_argument("--shared-preparation", action="append", default=[], metavar="JSON",
+                      help="共通準備の対象ケース・確認コマンドをJSONまたはJSONファイルで指定する。複数指定可")
     plan.add_argument(
         "--baseline",
         action="append",
@@ -199,7 +202,7 @@ def baseline(root, paths):
     return result
 
 
-def cases_from(root, paths, rules):
+def cases_from(root, paths, rules, saved_plans):
     phases = {}
     for raw in paths:
         name = file_name(root, raw)
@@ -213,11 +216,24 @@ def cases_from(root, paths, rules):
             raise ValueError(f"{name} の試験工程に対応するケース列を確認する")
         template = read_sections(PHASE_DIR / phase / "references/template.md")
         expected = next(table_rows(n) for n in template[CASE_SECTION] if n.type == "table")
+        records = section_rows(sections, CASE_SECTION)
+        if tuple(table[0]) == legacy_test_headers(expected[0]):
+            saved_cases = saved_plans.get(phase, {}).get("cases", {})
+            old_headers = set(table[0])
+            known = {key for key, case in saved_cases.items()
+                     if case["document"] == name and case["fields"].keys() == old_headers}
+            present = {item_id(row[CASE]) for row in records}
+            if not present or not present <= known:
+                raise ValueError(
+                    f"{name} — 旧書式はこの作業 ID に保存済みのケースだけで参照できる。"
+                    "ケース ID を引き継ぎ、前提・期待結果を箇条書きにし、"
+                    "入力値・ファイルを使う操作に書いた連番の手順へ移行する"
+                )
         errors = check_table(expected, table, required=True)
         if errors:
             raise ValueError(f"{name} — " + "、".join(errors))
         cases = phases.setdefault(phase, {})
-        for row in section_rows(sections, CASE_SECTION):
+        for row in records:
             key = required(item_id(row[CASE]), "ケース ID")
             if key in cases:
                 raise ValueError(f"{phase} のケース ID が重複している。{key}")
@@ -225,16 +241,35 @@ def cases_from(root, paths, rules):
     return phases
 
 
+def external_case_problems(resources, phase, case, *field_sets):
+    conditions = []
+    for fields in field_sets:
+        for name, value in fields.items():
+            if name.startswith("前提"):
+                # A literal resource name counts. A longer sample command in backticks does not.
+                unquoted_ids = re.sub(r"(?<!`)`(EXT-[A-Za-z0-9][A-Za-z0-9_-]*)`(?!`)", r"\1", value)
+                conditions.append(visible_text(unquoted_ids, mask_code=True))
+    return resources.case_references(phase, case, conditions)
+
+
 def register(conn, root, args, gates, rules):
     if not gates:
         raise ValueError("作業範囲を start で登録する")
-    planned = cases_from(root, args.document, rules)
+    saved = plans_for(conn, args.work_id)
+    planned = cases_from(root, args.document, rules, saved)
+    resources = readiness.Review.read(root, args.work_id, conn)
+    for phase, cases in planned.items():
+        problems = resources.unplanned(phase, cases)
+        for case, entry in cases.items():
+            problems.extend(external_case_problems(resources, phase, case, entry["fields"]))
+        if problems:
+            raise ValueError("、".join(problems))
     scope = next(iter(gates.values())).scope
     if not planned or set(planned) != set(scope).intersection(rules):
         raise ValueError("今回の作業範囲に含まれる全試験工程のケースを一括して登録する")
-    saved = plans_for(conn, args.work_id)
     batch = sorted(planned)
     files = baseline(root, args.baseline)
+    groups = preparation.plan_groups(root, args.shared_preparation, planned)
     for phase, cases in planned.items():
         definition = {
             "batch": batch,
@@ -242,6 +277,8 @@ def register(conn, root, args, gates, rules):
             "baseline": files,
             "cases": cases,
         }
+        if phase in groups:
+            definition["preparations"] = groups[phase]
         if phase in saved:
             if saved[phase] != definition:
                 raise ValueError(f"{phase} の登録済み初回計画は変更できない")
@@ -274,19 +311,22 @@ def first_pending(plans, attempts, phase):
     ]
 
 
-def current_cases(root, plan, phase, rules):
-    paths = sorted({case["document"] for case in plan["cases"].values()})
-    observed = cases_from(root, paths, rules).get(phase, {})
+def current_cases(root, plan, phase, rules, *, case_id=None):
+    planned = plan["cases"] if case_id is None else {case_id: plan["cases"][case_id]}
+    paths = sorted({case["document"] for case in planned.values()})
+    observed = cases_from(root, paths, rules, {phase: plan}).get(phase, {})
+    if case_id is not None:
+        observed = {key: case for key, case in observed.items() if key == case_id}
     target = rules[phase].case_column
-    if observed.keys() != plan["cases"].keys() or any(
-        item_id(case["fields"][target]) != item_id(plan["cases"][key]["fields"][target])
+    if observed.keys() != planned.keys() or any(
+        item_id(case["fields"][target]) != item_id(planned[key]["fields"][target])
         for key, case in observed.items()
     ):
         raise ValueError(f"{phase} の計画ケースまたは対応する対象 ID が変更された")
     return observed
 
 
-def begin(conn, root, args, plans, attempts, rules, target_inputs, target_checks):
+def begin(conn, root, args, plans, attempts, rules, target_inputs, target_checks, resources=None, *, mode="production"):
     phase, key = args.phase, args.case_id
     plan = plans.get(phase)
     if not plan or key not in plan["cases"]:
@@ -306,15 +346,17 @@ def begin(conn, root, args, plans, attempts, rules, target_inputs, target_checks
     if not past and args.baseline is not None:
         raise ValueError("初回の固定ファイルは test-plan で登録する")
     files = baseline(root, args.baseline if args.baseline is not None else plan["baseline"])
-    if not args.blocked:
-        if not past:
-            for other in plan["batch"]:
-                if current_cases(root, plans[other], other, rules) != plans[other]["cases"]:
-                    raise ValueError("初回一巡前に試験の入力・手順・期待結果が変更された")
-            if files != plan["baseline"]:
-                raise ValueError("初回一巡前に固定したファイルが変更された")
-        else:
-            entry = current_cases(root, plan, phase, rules)[key]
+    if past:
+        try:
+            entry = current_cases(root, plan, phase, rules, case_id=key if args.blocked else None)[key]
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{phase}/{key} の再試験で現在のケースを確認できない。{error}") from error
+    elif not args.blocked:
+        for other in plan["batch"]:
+            if current_cases(root, plans[other], other, rules) != plans[other]["cases"]:
+                raise ValueError("初回一巡前に試験の入力・手順・期待結果が変更された")
+        if files != plan["baseline"]:
+            raise ValueError("初回一巡前に固定したファイルが変更された")
     command = None
     if args.command == "test-run":
         command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
@@ -339,6 +381,19 @@ def begin(conn, root, args, plans, attempts, rules, target_inputs, target_checks
         "target_inputs": sorted(target_inputs or {}),
         "target_check": target_checks.get(target, ""),
     }
+    if phase == acceptance.PHASE and not args.blocked:
+        upstream = acceptance.source_items(root, target_inputs, mode)
+        basis = acceptance.basis_items(read_sections(root / entry["document"]))
+        data["acceptance_items"] = acceptance.condition_items(upstream.get(target, ()), basis.get(target, ()))
+        data["acceptance_single_case"] = sum(
+            item_id(case["fields"][rules[phase].case_column]) == target for case in plan["cases"].values()
+        ) == 1
+    if resources is not None:
+        problems = external_case_problems(resources, phase, key, plan["cases"][key]["fields"], entry["fields"])
+        if problems:
+            raise ValueError("、".join(problems))
+        data["external"] = resources.case_snapshot(args.work_id, phase, key, args.environment)
+    preparation.guard_case(conn, root, args, plan, data)
     cursor = conn.execute(
         "INSERT INTO test_attempts(work_id,phase,case_id,data) VALUES (?,?,?,?)",
         (args.work_id, phase, key, encoded(data)),
@@ -379,40 +434,98 @@ def preserve_log(root, raw):
         path.unlink(missing_ok=True)
 
 
-def condition_change(root, plan, run, rules):
+def condition_change(root, plan, run, rules, work=None):
     try:
+        if problem := preparation.trial_problem(root, run):
+            return problem
         current = current_cases(root, plan, run.phase, rules)
         if current[run.case] != run.start["case"]:
             return "ケースの手順・入力・期待結果が試行開始時と異なる"
         if baseline(root, run.start["baseline"]) != run.start["baseline"]:
             return "固定ファイルが試行開始時と異なる"
+        work = (run.start.get("external") or {}).get("work_id", work)
+        if work:
+            resources = readiness.Review.read(root, work)
+            changed = resources.trial_changes(run.phase, run)
+            changed.extend(external_case_problems(resources, run.phase, run.case, plan["cases"][run.case]["fields"],
+                                                  run.start["case"]["fields"]))
+            if changed:
+                return "、".join(changed)
     except (OSError, ValueError) as error:
         return f"試行開始時の条件を照合できない。{error}"
     return ""
 
 
-def record(conn, root, run, outcome, observed, evidence, plan, rules, *, requires_rerun=False):
+def record(conn, root, run, outcome, observed, evidence, plan, rules, *, requires_rerun=False, work=None):
     if run.result:
         raise ValueError(f"{run.name} の当初判定は記録済み")
     if run.start["blocked"] and outcome != "実施不能":
         raise ValueError("前提不成立として登録した試行の判定は実施不能")
+    observed, evidence, primary = preparation.blocked_proof(conn, root, run, observed, evidence)
     actual = required(observed, "実際の結果・阻害理由")
-    drift = "" if run.start["blocked"] else condition_change(root, plan, run, rules)
+    drift = "" if run.start["blocked"] else condition_change(root, plan, run, rules, work)
     log, checksum = preserve_log(root, evidence)
+    if not drift and outcome in TEST_OUTCOMES[:2]:
+        drift = readiness.observation_problem(run, root / log)
     data = {
         "at": now(),
         "outcome": "判定不能" if drift else outcome,
         "actual": actual,
         "reported": outcome,
+        "disposition_required": True,
         "drift": drift,
         "requires_rerun": requires_rerun,
         "log": log,
         "hash": checksum,
         "source": file_name(root, evidence),
     }
+    if run.phase == acceptance.PHASE and not run.start["blocked"] and not requires_rerun:
+        proof = acceptance.observations(run, actual, root / log)
+        data["acceptance_observations"] = proof
+        extra = [f"{key}{acceptance.ARROW}{value}" for key, readings in proof.items()
+                 for value in readings.values() if value not in actual]
+        if extra:
+            data["actual"] = "\n".join([actual, *extra])
+        if outcome == "合格" and not drift:
+            missing, failed = acceptance.case_assessment(run, proof, root / log)
+            if failed or missing:
+                data["outcome"] = "不合格" if failed else "判定不能"
+                details = [label + "、".join(parts) for label, parts in (
+                    ("実測が条件を満たさない。 ", failed), ("期待結果の観測が不足。 ", missing)
+                ) if parts]
+                data["acceptance_note"] = " ".join(details)
+    if primary is not None:
+        data["preparation_origin"] = primary
     conn.execute("INSERT INTO test_results VALUES (?,?)", (run.number, encoded(data)))
     run.result = data
-    return f"{run.name} 当初判定 {run.original}　証跡 {log}" + (f"　{drift}" if drift else "")
+    notes = [note for note in (drift, data.get("acceptance_note")) if note]
+    return "　".join([f"{run.name} 当初判定 {run.original}　証跡 {log}", *notes])
+
+
+def command_actual(capture, run, status):
+    observation = None
+    marker = b"RDC-OBSERVATION "
+    with capture.open("rb") as stream:
+        for line in stream:
+            if not line.startswith(marker):
+                continue
+            try:
+                message = json.loads(line[len(marker):], object_pairs_hook=readiness.unique_fields)
+            except (ValueError, RecursionError):
+                continue
+            if (not isinstance(message, dict) or message.keys() != {"run", "case", "actual"}
+                    or message["run"] != run.name or message["case"] != run.case):
+                continue
+            actual = message["actual"]
+            if (not isinstance(actual, str) or not actual.strip()
+                    or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]", actual)):
+                continue
+            if len(actual) + len(status) + 1 > 32767:
+                continue  # The observation and exit status share an Excel cell.
+            if observation is not None:
+                return status  # Multiple observations for this trial have no unique summary.
+            observation = actual.strip()
+    return f"{observation}\n{status}" if observation else status
 
 
 def execute_command(conn, root, work, run, rules):
@@ -423,7 +536,7 @@ def execute_command(conn, root, work, run, rules):
     capture = directory / f"{run.name}.in-progress.log"
     # Keep the live capture on interruption; the attempt was already committed before launch.
     with capture.open("xb") as log:
-        log.write((run.start["at"] + " " + run.start["operation"] + "\n").encode("utf-8"))
+        log.write((display_datetime(run.start["at"]) + " " + run.start["operation"] + "\n").encode("utf-8"))
         log.flush()
         requires_rerun = False
         try:
@@ -433,6 +546,7 @@ def execute_command(conn, root, work, run, rules):
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
+                env={**os.environ, "RDC_RUN_ID": run.name, "RDC_CASE_ID": run.case},
                 check=False,
             )
             actual = f"終了コード {proc.returncode}"
@@ -442,11 +556,13 @@ def execute_command(conn, root, work, run, rules):
             outcome = "判定不能"
             requires_rerun = True
         log.write(("\n" + actual + "\n").encode("utf-8"))
+    if not requires_rerun:
+        actual = command_actual(capture, run, actual)
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         plan = plans_for(conn, work)[run.phase]
         message = record(
-            conn, root, run, outcome, actual, capture, plan, rules, requires_rerun=requires_rerun
+            conn, root, run, outcome, actual, capture, plan, rules, requires_rerun=requires_rerun, work=work
         )
     capture.unlink()
     print(message)
@@ -467,21 +583,75 @@ def rejudge(conn, root, args, run, plans, attempts, rules):
     if (
         args.version != run.start["version"]
         or run.result.get("drift")
-        or condition_change(root, plans[run.phase], run, rules)
+        or condition_change(root, plans[run.phase], run, rules, args.work_id)
     ):
         raise ValueError("対象版・手順・入力・期待結果が異なる。再試験を行う")
     if digest(root / run.result["log"]) != run.result["hash"]:
         raise ValueError("当初の証跡を検証できない")
+    if args.outcome in TEST_OUTCOMES[:2] and (missing := readiness.observation_problem(run, root / run.result["log"])):
+        raise ValueError(missing)
     data = {
         "at": now(),
         "outcome": args.outcome,
         "reason": required(args.reason, "原証跡による再判定の根拠"),
+        "disposition_required": True,
     }
+    if run.phase == acceptance.PHASE and args.outcome == "合格":
+        proof = acceptance.reviewed_observations(run, root, data["reason"])
+        missing, failed = acceptance.case_assessment(run, proof, root / run.result["log"])
+        if missing or failed:
+            raise ValueError(f"{run.name} の同じ証跡では合格を確認できない。再試験する。 " + "、".join([*missing, *failed]))
+        data["acceptance_observations"] = proof
     conn.execute("INSERT INTO test_reviews(run,data) VALUES (?,?)", (run.number, encoded(data)))
     return f"{run.name} 再判定 {args.outcome}（当初判定 {run.original}）"
 
 
-def tables(phase, keys, attempts):
+def trial_snapshot(run, *, combined):
+    fields = run.start["case"]["fields"]
+    separate = all(header in fields for header in TEST_CONTENT)
+    details = [
+        f"{name}={value}" for name, value in fields.items()
+        if name != CASE and (combined or not separate or name not in TEST_CONTENT)
+    ]
+    if run.start.get("target_check"):
+        details.append(f"対象ID照合={run.start['target_check']}")
+    environments = (run.start.get("external") or {}).get("environments", [])
+    if environments:
+        details.append(f"実行環境={', '.join(environments)}")
+    trace = " ／ ".join(details)
+    if combined:
+        return [trace]
+    if separate:
+        return [trace, *(fields[name] for name in TEST_CONTENT)]
+
+    # The original six-column cases mixed setup and input. Keep their complete
+    # source text without assigning old inputs to operations after the fact.
+    old_names = next(names for source, names in LEGACY_CASE_CONTENT.items() if source in fields)
+    values = [f"旧書式の原文　{trace}", f"- 旧書式の「{old_names[0]}」に一括記録（原文は照合根拠欄）"]
+    for header, old_name, marker in zip(TEST_CONTENT[1:], old_names[1:], ("1. ", "- ")):
+        original = fields[old_name]
+        if trial_list_error(header, original) is None:
+            values.append(original)
+            continue
+        labeled = f"{marker}旧書式の原文　{original}"
+        if trial_list_error(header, labeled):
+            labeled = f"{marker}旧書式の「{old_name}」に一括記録（原文は照合根拠欄）"
+        values.append(labeled)
+    return values
+
+
+def trial_note(run, time_text=display_datetime):
+    note = run.start["reason"]
+    if run.result.get("drift"):
+        note += f" 入力判定 {run.result['reported']}。{run.result['drift']}"
+    if run.result.get("acceptance_note"):
+        note += f" 入力判定 {run.result['reported']}。{run.result['acceptance_note']}"
+    for review in run.reviews:
+        note += f" 再判定 {time_text(review['at'])} {review['outcome']}（{review['reason']}）"
+    return note.strip() or "該当なし（初回試行）"
+
+
+def tables(phase, keys, attempts, *, combined=False):
     runs, summary = [], []
     for key in keys:
         history = attempts.get((phase, key), [])
@@ -491,30 +661,20 @@ def tables(phase, keys, attempts):
         kind = "未着手"
         for index, run in enumerate(history):
             kind = "初回" if index == 0 else "再試験"
-            note = run.start["reason"]
-            if run.result.get("drift"):
-                note += f" 入力判定 {run.result['reported']}。{run.result['drift']}"
-            for review in run.reviews:
+            if run.reviews:
                 kind = "再判定"
-                note += f" 再判定 {review['at']} {review['outcome']}（{review['reason']}）"
-            fields = run.start["case"]["fields"]
-            conditions = " ／ ".join(
-                f"{header}={value}" for header, value in fields.items() if header != CASE
-            )
-            if run.start.get("target_check"):
-                conditions += f" ／ 対象ID照合={run.start['target_check']}"
             runs.append(
                 [
                     run.name,
-                    key,
-                    run.start["at"],
+                    key if combined else run.start["case"]["fields"][CASE],
+                    display_datetime(run.start["at"]),
                     run.start["version"],
-                    conditions,
+                    *trial_snapshot(run, combined=combined),
                     run.start["operation"],
                     run.result.get("actual", "実行中"),
                     run.original,
                     run.result.get("log", "実行中"),
-                    note.strip() or "該当なし（初回試行）",
+                    trial_note(run),
                 ]
             )
         summary.append(
@@ -528,7 +688,7 @@ def tables(phase, keys, attempts):
             ]
         )
     return {
-        RUN_SECTION: (RUN_COLUMNS, runs),
+        RUN_SECTION: (LEGACY_RUN_COLUMNS if combined else RUN_COLUMNS, runs),
         SUMMARY_SECTION: (SUMMARY_COLUMNS, summary),
         COUNT_SECTION: (COUNT_COLUMNS, counts(((phase, key) for key in keys), attempts)),
     }
@@ -553,13 +713,14 @@ def count_lines(keys, attempts):
     ]
 
 
-def cell(value):
-    return "<br>".join(str(value).splitlines()).replace("|", "&#124;")
+def cell(value, *, pipe="&#124;"):
+    return "<br>".join(str(value).splitlines()).replace("|", pipe)
 
 
 def markdown(title, headers, rows):
     def line(values):
-        return "| " + " | ".join(cell(v) for v in values) + " |"
+        # A table escape also preserves literal pipes inside inline code spans.
+        return "| " + " | ".join(cell(v, pipe=r"\|") for v in values) + " |"
 
     return "\n".join(
         [
@@ -572,7 +733,7 @@ def markdown(title, headers, rows):
     )
 
 
-def report(plans, attempts, selected=None):
+def report(plans, attempts, selected=None, *, upstream=None):
     blocks = []
     included = [
         (phase, key)
@@ -585,6 +746,19 @@ def report(plans, attempts, selected=None):
     for phase, plan in plans.items():
         if selected and phase != selected:
             continue
+        scope = {}
+        if phase == acceptance.PHASE:
+            cases = {key: entry["fields"] for key, entry in plan["cases"].items()}
+            finals = {key: runs[-1] for (p, key), runs in attempts.items() if p == phase}
+            cases.update({key: run.start["case"]["fields"] for key, run in finals.items()})
+            documents = []
+            for name in dict.fromkeys(entry["document"] for entry in plan["cases"].values()):
+                try:
+                    documents.append(read_sections(Path.cwd() / name, duplicate_errors=[]))
+                except (OSError, ValueError):
+                    continue  # An archived project's recorded cases and observations are still readable.
+            criteria = acceptance.criteria_for(upstream or {}, documents)
+            scope = acceptance.scope_rows(cases, finals, criteria, Path.cwd())
         for path in dict.fromkeys(case["document"] for case in plan["cases"].values()):
             keys = [key for key, case in plan["cases"].items() if case["document"] == path]
             blocks.append(f"# {phase}  {path}")
@@ -592,6 +766,9 @@ def report(plans, attempts, selected=None):
                 markdown(title, headers, rows)
                 for title, (headers, rows) in tables(phase, keys, attempts).items()
             )
+            if scope:
+                targets = dict.fromkeys(item_id(cases[key][acceptance.TARGET]) for key in keys)
+                blocks.append(markdown(acceptance.SCOPE, acceptance.COLUMNS, [scope[target] for target in targets]))
     return "\n\n".join(blocks) if blocks else "初回記録なし"
 
 
@@ -610,12 +787,37 @@ def completion_issues(root, phase, plan, attempts, documents):
                 issues.append(f"{key} の最終判定が未確定")
             elif row != history[-1].start["case"]["fields"]:
                 issues.append(f"{key} の提出条件が最終試行時と異なる")
-        for title, (headers, rows) in tables(phase, cases, attempts).items():
-            submitted = [
-                tuple(row.get(h, "") for h in headers) for row in section_rows(document, title)
-            ]
-            if Counter(submitted) != Counter(tuple(cell(v) for v in row) for row in rows):
-                issues.append(f"{title} が試験台帳と一致しない。test-report の記録を照合する")
+        submitted_runs = section_rows(document, RUN_SECTION)
+        combined = bool(submitted_runs and tuple(submitted_runs[0]) == LEGACY_RUN_COLUMNS) and all(
+            "前提" not in run.start["case"]["fields"]
+            for key in cases for run in attempts.get((phase, key), [])
+        )
+        # table_rows has already decoded modern Markdown table escapes. Older
+        # reports used an HTML entity, including inside code spans.
+        pipe = "&#124;" if combined else "|"
+        by_run = {run.name: run for key in cases for run in attempts.get((phase, key), [])}
+        for title, (headers, rows) in tables(phase, cases, attempts, combined=combined).items():
+            submitted = [table_rows(node) for node in document.get(title, []) if node.type == "table"]
+            mismatch = f"{title} が試験台帳と一致しない。test-report の記録を照合する"
+            if len(submitted) != 1 or tuple(submitted[0][0]) != headers:
+                issues.append(mismatch)
+                continue
+            submitted_rows = [list(row) for row in submitted[0][1:] if any(row)]
+            if title == RUN_SECTION:
+                when = headers.index("実施日時")
+                for row in submitted_rows:
+                    run = by_run.get(row[0])
+                    if not run or len(row) != len(headers):
+                        continue
+                    # Accept only the exact old timestamp/note for this RUN. Rounding arbitrary
+                    # submitted ISO values here would also accept incorrect seconds or review history.
+                    if row[when] == run.start["at"]:
+                        row[when] = display_datetime(run.start["at"])
+                    if run.reviews and row[-1] == cell(trial_note(run, str), pipe=pipe):
+                        row[-1] = cell(trial_note(run), pipe=pipe)
+            expected_rows = Counter(tuple(cell(v, pipe=pipe) for v in row) for row in rows)
+            if Counter(map(tuple, submitted_rows)) != expected_rows:
+                issues.append(mismatch)
     if Counter(seen) != Counter(planned.keys()):
         issues.append("提出したケースが初回に登録した計画と一致しない")
     for key in planned:
