@@ -88,9 +88,11 @@ def check_plugin_entries(manifest: dict, files: dict[str, bytes]) -> None:
     if (not any("check_postflight.py" in command for command in commands)
             or not (PLUGIN / "hooks/check_postflight.py").is_file()):
         raise ValueError("Codex Stop hook の報告検査スクリプトを確認する")
-    for name in ("documents/scripts/issue_log.py", "documents/scripts/gate_snapshot.py",
+    for name in ("documents/scripts/issue_log.py", "documents/scripts/issue_store.py", "documents/scripts/gate_snapshot.py",
                  "workflow/postflight/scripts/report.py", "workflow/postflight/references/report.schema.json",
                  "workflow/scripts/run_codex.py", "documents/scripts/design_files.py", "documents/scripts/excel_figures.py",
+                 "documents/scripts/excel_provenance.py", "documents/scripts/change_control.py",
+                 "workflow/change-control/SKILL.md", "workflow/change-control/references/change-impact-template.md",
                  "documents/scripts/readiness.py", "documents/scripts/defect_tracking.py", "documents/scripts/rdc_dates.py",
                  "documents/scripts/acceptance.py", "documents/scripts/test_preparation.py",
                  "documents/templates/unit-testing-defect-log.md", "documents/templates/integration-testing-defect-log.md",

@@ -16,6 +16,16 @@
 uv run .compass/documents/scripts/check_phase_gate.py start --work-id change-42 --mode production --scope basic-design,integration-testing --phase basic-design
 ```
 
+### リリース後の変更
+
+公開済みの製品を改訂する場合は、[変更管理 Skill](../workflow/change-control/SKILL.md)に従い、編集前に対象版と影響資料を登録する。`--post-release` の既定記録は `.compass/records/changes/<作業ID>.md`。別のパスに同形式で記録する場合は `--change-record` に対象を指定する。登録済みの作業は、同じ作業 ID で判定を再開する。
+
+```powershell
+uv run .compass/documents/scripts/check_phase_gate.py start --work-id booking-cancel-48h --mode production --scope requirements-definition,basic-design,detailed-design,implementation,unit-testing,integration-testing,system-testing,release --phase requirements-definition --post-release
+```
+
+`finish` は変更対象と変更前の版を照合する。更新漏れ、欠落、未確認の証跡があれば該当工程を保留する。通過後に対象資料が再変更された場合は `status` で確認し、必要な工程を再判定する。リリースでは影響先を全件照合し、原本・図に対して古い納品用Excelや未完了の引継ぎがあれば保留する。ファイルの変更は版確認の根拠。要件と設計の意味の一致は担当者が改訂箇所・試験結果を照合する。
+
 ### 外部サービス・実機の準備
 
 実装や単独の試験では、着手前に[外部サービス・実機の準備](readiness.md)を確認する。前提がある場合は `readiness-review` で作業 ID に登録し、対象がなければ `start --no-external` で確認を記録する。特定タスク・ケースだけが使う資源は該当の実行前に判定する。
@@ -26,7 +36,8 @@ uv run .compass/documents/scripts/check_phase_gate.py start --work-id change-42 
 
 | 課題の状態 | 着手前・完了前の扱い | 次の操作 |
 | --- | --- | --- |
-| 未照会・確認待ち | 指定した判定時点に到達すると保留 | 判断区分・決定責任者に従い、必要な回答または事実を確認する |
+| 未照会 | 指定した判定時点に到達すると保留 | 顧客判断ならユーザーに直接質問する。事実確認は資料・実測、開発判断は委任範囲と根拠を確認する |
+| 確認待ち | 回答を要する作業を保留 | 送信済みの質問に対する回答を待つ。独立して実施できる作業を進める |
 | 対応待ち | 回答・決定済み。指定した判定時点に到達すると保留 | 同じ課題 ID の決定を成果物へ反映し、確認したファイルと証跡を記録する |
 | 完了 | 決定責任者、決定日、内容・根拠、反映先・証跡と全反映資料の SHA-256 を照合する。顧客判断では回答元も必要 | 記録と現在の資料の版が一致すれば、ほかの工程条件を確認する |
 

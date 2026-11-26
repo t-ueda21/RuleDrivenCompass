@@ -1,5 +1,6 @@
 """Exercise the published Excel exporter from an initialized consumer project."""
 
+import base64
 import json
 import os
 import subprocess
@@ -13,6 +14,10 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SETUP = ROOT / "plugins/compass/skills/compass-setup/scripts/setup.py"
+ISSUE_HEADERS = [
+    "課題 ID", "発生フェーズ", "状態", "確認事項", "確認先", "確認日", "回答・決定日", "回答・決定内容",
+    "判断根拠・参照先", "反映先", "反映確認・証跡", "影響する項目・範囲（補足）", "次の確認・対応予定（補足）",
+]
 
 
 def workbook_contents(path):
@@ -24,6 +29,17 @@ def workbook_contents(path):
             if name.startswith("xl/worksheets/") and name.endswith(".xml")
         )
     return [sheet.get("name") for sheet in sheets], text
+
+
+def worksheet_rows(book, index):
+    with ZipFile(book) as package:
+        sheet = ElementTree.fromstring(package.read(f"xl/worksheets/sheet{index}.xml"))
+    return [["".join(cell.itertext()) for cell in row.findall("{*}c")]
+            for row in sheet.findall(".//{*}sheetData/{*}row")]
+
+
+def markdown_table(headers, rows):
+    return "\n".join("| " + " | ".join(row) + " |" for row in [headers, ["---"] * len(headers), *rows])
 
 
 class ExcelBooksTests(unittest.TestCase):
@@ -59,6 +75,108 @@ class ExcelBooksTests(unittest.TestCase):
         run = subprocess.run(command, capture_output=True, encoding="utf-8", env=self.env)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_old_internal_issue_ledger_and_its_copy_export_only_the_current_form(self):
+        private_headers = ["作業 ID", "判断区分", "決定責任者", "判定工程", "判定時点", "共有範囲",
+                           "顧客向け確認事項", "顧客向け決定内容", "顧客向け回答期限", "顧客向け反映先", "確認版"]
+        headers = [*ISSUE_HEADERS, *private_headers]
+        event_headers = ["課題 ID", "記録日", "操作", "記録者", "操作理由", "操作 ID", "入力SHA-256", *headers[1:]]
+        current = ["Q-015", "基本設計", "完了", r"選択 A\|B<br />次の行", "業務責任者",
+                   "2026-11-22T16:02:58Z", "2026/11/24 08:30<!--rdc-date:2026-11-23T23:30:42Z-->",
+                   "回答本文", "[会議録][record]", "R-201", "仕様書と照合", "対象範囲", "完了"]
+        private = ["private-work", "開発判断", "private-owner", "basic-design", "着手前", "内部限定",
+                   "private-question", "private-answer", "private-deadline", "private-reference",
+                   "![private-evidence](evidence.png)"]
+        event = ["Q-015", "2026-11-20", "決定", "private-actor", "private-history", "private-key", "f" * 64,
+                 *current[1:], *private]
+        log = self.root / ".compass/records/issue-log.md"
+        copy = self.docs / "copied-record.markdown"
+        for path, title in ((log, "課題管理表"), (copy, "予約受付 課題管理表")):
+            path.write_text(
+                f"# {title}\n\n## 文書管理\n\n| 記録項目 | 内容 |\n|---|---|\n| 対象 | 予約受付 |\n\n"
+                "## 変更履歴\n\n| 版・日付 | 変更理由 |\n|---|---|\n| 2026-11-21 | 仕様レビュー |\n\n"
+                "## 課題一覧\n\n" + markdown_table(headers, [[*current, *private]]) +
+                "\n\n## 意思決定履歴\n\n" + markdown_table(event_headers, [event]) +
+                "\n\n[record]: notes/meeting.md\n", encoding="utf-8")
+            (path.parent / "evidence.png").write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        self.export(log, copy)
+        for title in ("課題管理表", "予約受付 課題管理表"):
+            with self.subTest(title=title):
+                book = self.books / f"{title}.xlsx"
+                names, text = workbook_contents(book)
+                self.assertEqual(names, ["タイトル", "変更履歴", "課題一覧"])
+                self.assertIn("予約受付", text)
+                self.assertIn("仕様レビュー", text)
+                self.assertIn("2026/11/21", text)
+                rows = worksheet_rows(book, 3)
+                self.assertEqual(rows[1], ISSUE_HEADERS)
+                self.assertEqual(rows[2], [*current[:3], "選択 A|B\n次の行", "業務責任者",
+                                           "2026/11/23 01:02", "2026/11/24 08:30", "回答本文",
+                                           "会議録 (notes/meeting.md)", *current[9:]])
+                with ZipFile(book) as package:
+                    self.assertFalse(any(p.startswith("xl/media/") for p in package.namelist()))
+                    xml = " ".join(ElementTree.tostring(ElementTree.fromstring(package.read(p)), encoding="unicode")
+                                   for p in package.namelist() if p.endswith((".xml", ".rels")))
+                for marker in (*private_headers, "private-", "f" * 64, "rdc-date:", "意思決定履歴"):
+                    self.assertNotIn(marker, xml)
+
+    def test_empty_project_ledger_uses_the_standard_form_and_other_reports_keep_their_sections(self):
+        log = self.root / ".compass/records/issue-log.md"
+        unrelated = self.docs / "review.md"
+        tables = ("## 課題一覧\n\n" + markdown_table([*ISSUE_HEADERS, "作業 ID"], []) +
+                  "\n\n## 意思決定履歴\n\n" + markdown_table(["課題 ID", "状態", "操作", "操作理由"], []) + "\n")
+        log.write_text("# 予約台帳\n\n" + tables, encoding="utf-8")
+        unrelated.write_text("# レビュー議事録\n\n" + tables, encoding="utf-8")
+        self.export(log, unrelated)
+        book = self.books / "予約台帳.xlsx"
+        self.assertEqual(workbook_contents(book)[0], ["タイトル", "変更履歴", "課題一覧"])
+        self.assertEqual(worksheet_rows(book, 3)[1:], [ISSUE_HEADERS, [""] * 13])
+        with ZipFile(book) as package:
+            sheet = ElementTree.fromstring(package.read("xl/worksheets/sheet3.xml"))
+        self.assertEqual(sheet.find("{*}autoFilter").get("ref"), "A3:M4")
+        self.assertEqual(sheet.find(".//{*}pane").get("topLeftCell"), "D4")
+        names, text = workbook_contents(self.books / "レビュー議事録.xlsx")
+        self.assertIn("意思決定履歴", names)
+        self.assertIn("操作理由", text)
+
+    def test_headerless_legacy_issue_columns_and_project_notes_survive_on_the_issue_sheet(self):
+        log = self.docs / "early.md"
+        log.write_text(
+            markdown_table(["ID", "フェーズ", "確認事項", "回答・決定", "反映先", "状態", "案件メモ"],
+                           [["Q-090", "調査", "受付条件", "合意", "R-90", "完了", "独自の記録"]]) +
+            "\n\n## 連絡先\n\nレビュー担当は業務課。\n", encoding="utf-8")
+        self.export(log, "-o", "旧台帳.xlsx")
+        book = self.books / "旧台帳.xlsx"
+        names, text = workbook_contents(book)
+        self.assertEqual(names, ["タイトル", "変更履歴", "課題一覧"])
+        rows = worksheet_rows(book, 3)
+        self.assertIn(ISSUE_HEADERS, rows)
+        self.assertIn(["Q-090", "調査", "完了", "受付条件", "", "", "", "合意", "", "R-90", "", "", ""], rows)
+        for note in ("案件メモ", "独自の記録", "連絡先", "レビュー担当は業務課。"):
+            self.assertIn(note, text)
+        self.assertLessEqual(max(map(len, rows)), 13)
+
+    def test_ledger_commands_export_current_text_with_escaped_markdown_delimiters(self):
+        log = self.root / ".compass/records/issue-log.md"
+        question = "記号 \\| と <br /> の例。\n共有先 " + r"\\server\資料" + "\\"
+        self.issue("register", "Q-036", {"作業 ID": "private-work", "発生フェーズ": "調査", "判断区分": "開発判断",
+                   "決定責任者": "private-owner", "判定工程": "basic-design", "判定時点": "完了前", "確認事項": question})
+        self.export(log)
+        book = self.books / "課題管理表.xlsx"
+        names, text = workbook_contents(book)
+        self.assertEqual(names, ["タイトル", "変更履歴", "課題一覧"])
+        self.assertIn(ISSUE_HEADERS, worksheet_rows(book, 3))
+        data = next(row for row in worksheet_rows(book, 3) if row[0] == "Q-036")
+        self.assertEqual(data[3], question)
+        self.assertNotIn("private-", text)
+        copy = self.docs / "copied-issue-log.md"
+        copy.write_bytes(log.read_bytes())
+        self.export(copy, "-o", "台帳コピー.xlsx")
+        copied = self.books / "台帳コピー.xlsx"
+        self.assertEqual(workbook_contents(copied), (names, text))
+        self.assertEqual(worksheet_rows(copied, 3), worksheet_rows(book, 3))
+        self.assertNotIn("rdc-issue-log:", text)
+
     def test_customer_projection_of_legacy_rows_is_private_by_default(self):
         log = self.root / ".compass/records/issue-log.md"
         log.write_text(
@@ -83,7 +201,7 @@ class ExcelBooksTests(unittest.TestCase):
                   "顧客向け確認事項": "取消期限を24時間前または開始直前から選択してください。",
                   "顧客向け回答期限": "要件定義レビューまで"}
         self.issue("register", "Q-021", fields)
-        self.issue("ask", "Q-021", {"確認先": "予約業務責任者"})
+        self.issue("ask", "Q-021", {"確認先": "予約業務責任者"}, "--reason", "予約レビューの期限に関する質問")
         self.issue("register", "Q-022", {**fields, "作業 ID": "storage", "共有範囲": "内部限定",
                                         "判断区分": "開発判断", "決定責任者": "開発側",
                                         "顧客向け確認事項": "", "顧客向け回答期限": ""})
@@ -98,9 +216,10 @@ class ExcelBooksTests(unittest.TestCase):
         _, on_hold = workbook_contents(book)
         self.assertEqual(on_hold.count("確認依頼"), 1)
         self.assertIn(fields["顧客向け確認事項"], on_hold)
-        self.issue("decide", "Q-021", {"回答・決定内容": "社内限定の顧客回答記録",
+        self.issue("decide", "Q-021", {"確認先": "予約業務責任者", "回答・決定内容": "社内限定の顧客回答記録",
                                       "判断根拠・参照先": "社内限定の根拠",
-                                      "顧客向け決定内容": "受取開始の24時間前まで。期限ちょうどを含む。"})
+                                      "顧客向け決定内容": "受取開始の24時間前まで。期限ちょうどを含む。"},
+                   "--answer-quote", "社内限定の原文。期限は受取の24時間前まで。")
         self.export("--audience", "customer", log)
         def sheet(label):
             with ZipFile(book) as archive:
@@ -287,6 +406,9 @@ assert observed == ['read', 'publish'], observed
         template = self.books / "テンプレート_結合試験書.xlsx"
         self.assertIn("実測値1234", workbook_contents(output)[1])
         self.assertNotIn("実測値1234", workbook_contents(template)[1])
+        issue_template = self.books / "テンプレート_課題管理表.xlsx"
+        self.assertEqual(workbook_contents(issue_template)[0], ["タイトル", "変更履歴", "課題一覧"])
+        self.assertEqual(worksheet_rows(issue_template, 3)[1:], [ISSUE_HEADERS, [""] * 13])
         for phase in ("単体試験", "結合試験", "総合試験"):
             name = f"テンプレート_{phase}不具合管理表.xlsx"
             sheets, body = workbook_contents(self.books / name)
@@ -325,7 +447,7 @@ assert observed == ['read', 'publish'], observed
                    "決定責任者": "予約業務責任者", "判定工程": "requirements-definition", "判定時点": "完了前",
                    "共有範囲": "顧客共有", "確認事項": "予約締切の決定",
                    "顧客向け確認事項": "予約締切を選択してください。", "顧客向け回答期限": "2026-11-22T16:02:58.999Zまでに"})
-        self.issue("ask", "Q-017", {"確認先": "予約業務責任者"})
+        self.issue("ask", "Q-017", {"確認先": "予約業務責任者"}, "--reason", "予約レビューの期限に関する質問")
         self.export("--audience", "customer", log)
         _, content = workbook_contents(self.books / "顧客確認事項一覧.xlsx")
         self.assertIn("2026/11/23 01:02までに", content)

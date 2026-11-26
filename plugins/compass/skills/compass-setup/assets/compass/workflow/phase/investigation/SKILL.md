@@ -30,7 +30,7 @@ description: Use when the RDC work scope includes investigation (調査), such a
 
 再現・原因分析、選択肢の比較、業務フローの整理が必要なときは、[調査の確認基準](references/checkpoints.md) を参照する。
 
-構成候補の費用を比較する場合は、[コスト試算テンプレート](references/cost-estimate.md) を使う。試算結果、前提、単価の根拠、確認が残る費目を調査報告書から参照できるようにする。
+構成候補の費用は平常月の使用量で試算する。年間運用費は平常月額の12か月分とする。試算結果、使用量、単価の根拠、未確認の費目を調査報告書から参照できるようにする。[コスト試算テンプレート](references/cost-estimate.md)
 
 ## 完了条件
 

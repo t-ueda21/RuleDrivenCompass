@@ -1,6 +1,6 @@
 # Rule Driven Compass
 
-Rule Driven Compass（RDC）は、CodexとClaude Codeで開発工程・検証・報告の手順を共用するプラグイン。対象プロジェクトの `.compass/` に、9工程とその補助を含む17個のワークフローSkill、技術ガイド、設計・試験テンプレート、フェーズゲート、Excel出力を配置する。
+Rule Driven Compass（RDC）は、CodexとClaude Codeで開発工程・検証・報告の手順を共用するプラグイン。対象プロジェクトの `.compass/` に、9工程とリリース後の変更管理を含むワークフローSkill、技術ガイド、設計・試験テンプレート、フェーズゲート、Excel出力を配置する。
 
 ## インストール
 
@@ -17,7 +17,7 @@ Rule Driven Compass（RDC）は、CodexとClaude Codeで開発工程・検証・
 
 1. 導入先のプロジェクトを開き、Codexでは `$compass:compass-setup`、Claude Codeでは `/compass:compass-setup` を実行する。セットアップにはPython 3.10以上または `uv` を使う。
 2. 通常の依頼では `AGENTS.md` から `.compass/README.md` を参照する。Claude Codeでは既存のプロジェクト指示ファイルが優先される場合がある。セットアップは対象プロジェクトの既存の `CLAUDE.md`、`.claude/CLAUDE.md`、`CLAUDE.local.md` の順で最初の1ファイルに、必要に応じて `AGENTS.md` の参照を追記する。上位ディレクトリの指示やクライアント設定を使う場合も、`/compass:compass-workflow` からRDCを直接利用できる。[Claude Codeの指示ファイル仕様](https://code.claude.com/docs/en/memory#when-claude-code-reads-agentsmd)
-3. 初めて未決事項を登録した時点で課題台帳、工程着手時に工程判定の台帳を `.compass/records/` に生成する。顧客の回答と開発側の反映を同じ課題 ID で追跡する。内部用・顧客用のExcelは必要時に `books/` に出力する。[課題管理の手順](plugins/compass/skills/compass-setup/assets/compass/workflow/issue-tracking/SKILL.md)
+3. 案件の課題は `.compass/records/issue-log.md` の13列で確認する。顧客の回答と開発側の反映は同じ課題 ID で追跡し、操作履歴と工程判定は同フォルダのSQLiteに記録する。Excelは必要時に `books/` に出力する。[課題管理の手順](plugins/compass/skills/compass-setup/assets/compass/workflow/issue-tracking/SKILL.md)
 4. Codexの通常チャットは、信頼済みの終了時フックで推奨の欠落を検出する。最終回答を表示前に検査する場合は、導入先の `.compass/workflow/scripts/run_codex.py` を使う。[報告・検査の利用方法](plugins/compass/skills/compass-setup/assets/compass/workflow/postflight/references/reporting.md)
 
 再セットアップは既存の案件記録とプロジェクト指示を保持する。共通ファイルの同じパスに異なる内容がある場合は差分を確認し、配布版へ更新するときにセットアップスクリプトへ `--update` を指定する。

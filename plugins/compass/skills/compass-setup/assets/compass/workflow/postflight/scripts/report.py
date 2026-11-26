@@ -8,7 +8,7 @@ from pathlib import Path
 
 FRAMEWORK = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(FRAMEWORK / "documents/scripts"))
-from issue_log import read_ledger, reflection_problems
+from issue_log import customer_question, direct_questions, question_subject, read_ledger, reflection_problems
 from rdc_dates import display_date_field
 
 
@@ -132,11 +132,9 @@ def recommend(row: dict) -> str:
             return f"{issue} の判断保留後の対応として、{plan}。"
         return f"開発側が {issue} の保留理由に応じた次の確認予定を台帳に記録する。"
     owner = " ".join((row.get("決定責任者") or row.get("確認先") or "決定責任者").split())
-    subject = " ".join((row.get("確認事項") or "台帳の確認事項").split())
     customer = row.get("判断区分") == "顧客判断"
+    subject = question_subject(row) if customer else " ".join((row.get("確認事項") or "台帳の確認事項").split())
     deadline = customer_deadline(row) if customer else ""
-    if customer and row.get("共有範囲") == "顧客共有":
-        subject = " ".join((row.get("顧客向け確認事項") or subject).split())
     due = deadline
     if deadline and not deadline.endswith(("までに", "前に")):
         due += "に" if deadline.endswith(("まで", "前")) else "までに"
@@ -145,9 +143,9 @@ def recommend(row: dict) -> str:
         if not target or any(word in target for word in ("未定", "未記入", "未反映", "未設定")) or target in ("なし", "-"):
             target = "対象の成果物"
         return f"開発側が {issue} の決定を{target}に反映する。"
+    if customer and state in {"未照会", "確認待ち"}:
+        return f"{owner}が{due} {issue}「{subject}」に回答する。"
     if state == "確認待ち":
-        if customer:
-            return f"{owner}が{due} {issue}「{subject}」に回答する。"
         return f"担当者が {issue}「{subject}」について{owner}からの回答を受領した時点で台帳に記録する。"
     if row.get("判断区分") == "事実確認":
         return f"{owner}が {issue}「{subject}」を資料または実測で確認する。"
@@ -158,7 +156,12 @@ def recommend(row: dict) -> str:
 
 def first_pending(rows: list[dict]) -> dict:
     priority = {"対応待ち": 0, "未照会": 1, "確認待ち": 2}
-    return min(rows, key=lambda row: 0 if row.get("反映版の不一致") else priority.get(row["状態"], 3))
+    return min(rows, key=lambda row: (not needs_question(row),
+                                      0 if row.get("反映版の不一致") else priority.get(row["状態"], 3)))
+
+
+def needs_question(row: dict) -> bool:
+    return row.get("判断区分") == "顧客判断" and row["状態"] == "未照会"
 
 
 def visible_lines(text: str):
@@ -172,6 +175,25 @@ def visible_lines(text: str):
             fence = ""
         elif not fence and stripped and not line.startswith(("    ", "\t")) and not stripped.startswith(">"):
             yield stripped
+
+
+def validate_customer_question(text: str, pending: list[dict], action: str) -> None:
+    unasked = [row for row in pending if needs_question(row)]
+    if not unasked:
+        return
+    action_ids = set(ISSUE_ID.findall(action))
+    unasked = [row for row in unasked if row["課題 ID"] in action_ids] or unasked
+    for line in visible_lines(text):
+        ids = set(ISSUE_ID.findall(line))
+        for sentence in direct_questions(line):
+            for row in unasked:
+                if ids and row["課題 ID"] not in ids:
+                    continue
+                subject = question_subject(row)
+                terms = re.findall(r"[一-龯々]{2,}|[ァ-ヺー]{2,}|[A-Za-z0-9]+", ISSUE_ID.sub("", subject))
+                if subject in sentence or any(word.casefold() in sentence.casefold() for word in terms):
+                    return
+    raise ValueError("未照会の顧客判断について、この回答の本文で具体的に質問する。")
 
 
 def canonical_issue(action: str, pending: list[dict]) -> dict | None:
@@ -202,7 +224,7 @@ def selected_issue(action: str, pending: list[dict]) -> dict:
                            r"(?:顧客|" + re.escape(owner) + r")(?:に|へ).*(?:確認|照会|依頼|質問)", action)
         if asking or not DEVELOPER_ACTOR.search(action) or not re.search(r"反映|適用|更新|改訂|実装|修正|記載", action):
             raise ValueError("回答済みの決定を開発側で成果物に反映する操作を示す。")
-    elif row["状態"] == "確認待ち":
+    elif row["状態"] == "確認待ち" or needs_question(row):
         if row.get("判断区分") == "顧客判断":
             owner = row.get("決定責任者") or row.get("確認先") or "決定責任者"
             deadline = customer_deadline(row)
@@ -212,7 +234,7 @@ def selected_issue(action: str, pending: list[dict]) -> dict:
                     or (due and due not in action.replace("の", ""))
                     or not re.search(r"選択|選ぶ|決め|決定|確定|回答|返答|承認|判断", action)
                     or re.search(r"再照会|再質問|再確認|回答を(?:依頼|求め|待)|受領した時点", action)):
-                raise ValueError("照会済みの課題は決定責任者が期限までに選択・回答する操作を示す。")
+                raise ValueError("顧客判断は決定責任者が期限までに選択・回答する操作を示す。")
         elif not re.search(r"回答.{0,15}(?:受領|受け|待|記録)|回答期限|回答予定", action):
             raise ValueError("照会済みの課題は回答の受領・予定に沿った操作を示す。")
     elif row.get("判断区分") == "開発判断":
@@ -291,6 +313,7 @@ def validate_report(report: dict, pending: list[dict], phase: tuple[str, str] | 
         raise ValueError("完了した依頼には追加の操作を提案しない。")
     may_finish = (not phase and report["status"] in CAN_FINISH and no_in_scope_gap(report["unperformed"].strip())
                   and no_in_scope_gap(report["unknowns"].strip()))
+    validate_customer_question(report["result"] + "\n" + report["unknowns"], pending, report["next_action"])
     validate_action(report["next_action"].strip(), pending, may_finish, phase)
 
 
@@ -326,6 +349,8 @@ def validate_message(text: str, pending: list[dict], phase: tuple[str, str] | No
     for key in ("unknowns", "unperformed"):
         if FIELDS[key] in sections:
             may_finish = may_finish and no_in_scope_gap(" ".join(sections[FIELDS[key]]))
+    validate_customer_question("\n".join([*body, *sections.get(FIELDS["result"], []),
+                                          *sections.get(FIELDS["unknowns"], [])]), pending, action)
     validate_action(action, pending, may_finish, phase)
     return action
 

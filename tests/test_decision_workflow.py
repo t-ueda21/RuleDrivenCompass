@@ -20,11 +20,11 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path('.compass/workflow/postflight/scripts').resolve()))
 import report
-work, status, action = sys.argv[1:]
+work, status, action, *body = sys.argv[1:]
 pending, phase = report.work_state(Path.cwd(), work)
 if action == 'from-ledger':
     action = report.recommend(report.first_pending(pending))
-data = dict(status=status, result='今回の工程結果を確認した。', verification='台帳と成果物を照合した。',
+data = dict(status=status, result=body[0] if body else '今回の工程結果を確認した。', verification='台帳と成果物を照合した。',
             unperformed='なし', unknowns='なし', next_action=action)
 report.validate_report(data, pending, phase)
 print(report.render(data))
@@ -50,11 +50,11 @@ class InstalledBookingProject(unittest.TestCase):
         self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
         return run.stdout
 
-    def event(self, ticket, action, fields, *options):
+    def event(self, ticket, action, fields, *options, expected=0):
         source = self.root.parent / "入力.json"
         source.write_text(json.dumps(fields, ensure_ascii=False), encoding="utf-8")
         self.command(sys.executable, self.scripts / "issue_log.py", action, "--id", ticket,
-                     "--actor", "記録担当", "--fields", source, *options)
+                     "--actor", "記録担当", "--fields", source, *options, expected=expected)
 
     def gate(self, work, phase, action, *options, expected=0):
         return self.command("uv", "run", self.scripts / "check_phase_gate.py", action,
@@ -81,18 +81,25 @@ class DecisionWorkflowTests(InstalledBookingProject):
                    "判定工程": req, "判定時点": "完了前", "共有範囲": "顧客共有",
                    "顧客向け確認事項": "取消期限は24時間前または開始直前のどちらですか？",
                    "顧客向け回答期限": "要件定義レビューまで"})
-        self.event("Q-021", "ask", {"確認先": "予約業務責任者"})
         finish = ("--document", doc, "--evidence", doc, "--review", "confirmed")
         self.assertIn("着手可", self.gate("cancel", req, "start", "--scope", req, "--mode", "production"))
+        question = "Q-021　取消期限は24時間前または開始直前のどちらですか？"
+        self.assertIn(question, self.gate("cancel", req, "finish", *finish, expected=1))
+        self.command(sys.executable, "-c", REPORT, "cancel", "確認待ち", "from-ledger", expected=1)
+        shown = self.command(sys.executable, "-c", REPORT, "cancel", "確認待ち", "from-ledger", question)
+        self.assertIn(question, shown.split("次に推奨する作業")[0])
+        self.event("Q-021", "ask", {"確認先": "予約業務責任者"}, "--reason", "直前に表示したQ-021の取消期限の質問")
         self.assertIn("Q-021", self.gate("cancel", req, "finish", *finish, expected=1))
         self.assertIn("Q-021", self.customer_rows()["確認待ち"])
         waiting = self.command(sys.executable, "-c", REPORT, "cancel", "確認待ち", "from-ledger")
         self.assertIn("予約業務責任者", waiting.splitlines()[-1])
         self.assertIn("要件定義レビューまで", waiting.splitlines()[-1])
+        self.assertNotIn(question, waiting.split("次に推奨する作業")[0])
 
-        self.event("Q-021", "decide", {"回答・決定内容": "受取開始の24時間前まで。期限ちょうどを含む。",
+        self.event("Q-021", "decide", {"確認先": "予約業務責任者", "回答・決定内容": "受取開始の24時間前まで。期限ちょうどを含む。",
                    "判断根拠・参照先": "業務責任者が貸出準備時間を確保するため採用。",
-                   "顧客向け決定内容": "受取開始の24時間前まで。期限ちょうどを含む。", "反映先": "R-12・AC-12"})
+                   "顧客向け決定内容": "受取開始の24時間前まで。期限ちょうどを含む。", "反映先": "R-12・AC-12"},
+                   "--answer-quote", "貸出準備のため24時間前まで。期限ちょうどは受け付けます。")
         self.assertIn("Q-021", self.gate("cancel", req, "finish", *finish, expected=1))
         external = self.customer_rows()
         self.assertNotIn("Q-021", external["確認待ち"])

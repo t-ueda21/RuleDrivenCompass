@@ -10,7 +10,8 @@ sys.dont_write_bytecode = True
 BUNDLE = Path(__file__).resolve().parents[1] / "skills/compass-setup/assets/compass"
 sys.path.insert(0, str(BUNDLE / "workflow/postflight/scripts"))
 from report import (
-    ISSUE_ID, NEXT, WORK_LABEL, first_pending, phase_action, project_root, recommend, scoped_state, validate_message,
+    ISSUE_ID, NEXT, WORK_LABEL, customer_question, first_pending, needs_question, phase_action, project_root,
+    recommend, scoped_state, validate_message,
 )
 
 
@@ -82,7 +83,10 @@ def check(event: dict) -> dict:
     except (OSError, ValueError) as error:
         detail = str(error) if isinstance(error, ValueError) else "案件の台帳を読み取れなかった。"
     if pending:
-        detail += " 台帳上の次の操作は " + json.dumps(recommend(first_pending(pending)), ensure_ascii=False) + "。"
+        row = first_pending(pending)
+        if needs_question(row):
+            detail += " 利用者に示す質問例　" + customer_question(row)
+        detail += " 台帳上の次の操作は " + json.dumps(recommend(row), ensure_ascii=False) + "。"
     elif phase:
         detail += " 次の工程操作は " + phase_action(phase)
     if event.get("stop_hook_active"):

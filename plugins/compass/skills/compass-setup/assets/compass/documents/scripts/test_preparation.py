@@ -12,6 +12,7 @@ from pathlib import Path
 
 import readiness
 import test_history as journal
+from gate_snapshot import same_file_versions
 
 
 def arguments(commands, phases):
@@ -139,7 +140,7 @@ def case_checks(conn, root, args, plan, *, selected=None):
             continue
         if check.result:
             verify(root, check.result)
-            if check.start["inputs"] != journal.baseline(root, check.start["inputs"]):
+            if not journal.unchanged_baseline(root, check.start["inputs"]):
                 yield group, None
                 continue
         yield group, check
@@ -202,7 +203,7 @@ def trial_problem(root, run):
                 verify(root, proof)
                 current = latest(conn, proof["work"], run.phase, proof["group"], proof["environment"],
                                  version=run.start["version"])
-                if not current or current.name != proof["id"] or journal.baseline(root, proof["inputs"]) != proof["inputs"]:
+                if not current or current.name != proof["id"] or not journal.unchanged_baseline(root, proof["inputs"]):
                     return f"{proof['id']} の共通準備または入力が試行開始時と異なる"
     except (ValueError, OSError, sqlite3.Error) as error:
         return f"共通準備の証跡を照合できない。{error}"
@@ -234,7 +235,7 @@ def confirmed_case(conn, root, args, plans, attempts, rules, spec, check, mode):
         if run.result:
             return run
     else:
-        if check.start["inputs"] != journal.baseline(root, check.start["inputs"]):
+        if not journal.unchanged_baseline(root, check.start["inputs"]):
             raise ValueError(f"{check.name} の共通準備の入力が変わったため当時の前提を照合できない")
         call = argparse.Namespace(**vars(args))
         call.command, call.case_id, call.blocked = "test-begin", case, True
@@ -285,11 +286,13 @@ def start(conn, root, args, plans, attempts, rules, mode):
     inputs = journal.baseline(root, paths)
     if check:
         verify(root, check.result)
-        if (check.start["version"] == args.version and inputs == check.start["inputs"] and command == check.start["command"]
+        if (check.start["version"] == args.version and same_file_versions(root, inputs, check.start["inputs"])
+                and command == check.start["command"]
                 and (not reason or reason == check.start["reason"])):
             return check
     initial = journal.first_pending(plans, attempts, args.phase)
-    if check or command != spec["command"] or args.version != plan["version"] or inputs != paths:
+    if (check or command != spec["command"] or args.version != plan["version"]
+            or not same_file_versions(root, inputs, paths)):
         if initial:
             raise ValueError("初回一巡前の共通準備の変更・再確認。残るケース " + "、".join(initial))
         journal.required(reason, "共通準備の変更・再確認の理由")
@@ -330,7 +333,7 @@ def execute(conn, root, check):
                 actual += "。" + "".join(c for c in lines[-1].strip() if c.isprintable())[:500]
         except (OSError, KeyboardInterrupt, ValueError) as error:
             ok, actual = False, f"共通準備 {check.group} 起動・実行中断。{type(error).__name__} {error}"
-        if journal.baseline(root, check.start["inputs"]) != check.start["inputs"]:
+        if not journal.unchanged_baseline(root, check.start["inputs"]):
             ok = False
             actual += "。準備中に固定した入力が変更された"
         log.seek(0, os.SEEK_END)

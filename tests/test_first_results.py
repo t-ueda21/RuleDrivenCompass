@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from xml.etree import ElementTree
 from zipfile import ZipFile
@@ -249,6 +250,24 @@ class FirstResultTests(unittest.TestCase):
         self.document(PHASE, ["C1"], sections(self.report()), last)
         self.finish()
         self.assertIn(f"| C1 | {first} | 合格 | {last} | 合格 |", self.report())
+
+    def test_trial_after_compaction_records_actual_ledger_bytes_and_can_finish_against_its_original_input(self):
+        name = ".compass/records/issue-log.md"
+        path = self.root / name
+        path.parent.mkdir(parents=True)
+        path.write_text("## 課題一覧\n\n| 課題 ID | 状態 |\n| --- | --- |\n| Q-090 | 未照会 |\n", encoding="utf-8")
+        self.call("start", "--phase", PHASE, "--scope", PHASE, "--mode", "production", "--target-id", "T1",
+                  "--input-evidence", "spec.md", "--input-evidence", name)
+        self.plan(self.document(PHASE, ["C1"]))
+        subprocess.run([sys.executable, str(GATE.with_name("issue_log.py")), "compact", "--project", str(self.root)],
+                       check=True, capture_output=True)
+        run = self.begin("C1")
+        self.result(run)
+        with closing(sqlite3.connect(path.with_name("phase-gates.sqlite3"))) as conn:
+            recorded = json.loads(conn.execute("SELECT data FROM test_attempts").fetchone()[0])
+        self.assertEqual(recorded["baseline"][name], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.document(PHASE, ["C1"], sections(self.report()), run)
+        self.assertIn("通過", self.finish()[1])
 
     def test_case_cannot_register_an_unverified_upstream_id(self):
         self.start()

@@ -16,6 +16,8 @@ from tempfile import NamedTemporaryFile
 import acceptance
 import readiness
 import test_preparation as preparation
+from gate_snapshot import same_file_versions
+from issue_log import LEDGER
 from rdc_dates import display_datetime
 from check_document import (
     CASE,
@@ -202,6 +204,10 @@ def baseline(root, paths):
     return result
 
 
+def unchanged_baseline(root, saved):
+    return same_file_versions(root, saved, baseline(root, saved))
+
+
 def cases_from(root, paths, rules, saved_plans):
     phases = {}
     for raw in paths:
@@ -280,7 +286,14 @@ def register(conn, root, args, gates, rules):
         if phase in groups:
             definition["preparations"] = groups[phase]
         if phase in saved:
-            if saved[phase] != definition:
+            original = saved[phase]
+            if same_file_versions(root, original["baseline"], files):
+                definition["baseline"] = original["baseline"]
+            for group, spec in definition.get("preparations", {}).items():
+                prior = original.get("preparations", {}).get(group, {})
+                if "inputs" in prior and same_file_versions(root, prior["inputs"], spec["inputs"]):
+                    spec["inputs"] = prior["inputs"]
+            if original != definition:
                 raise ValueError(f"{phase} の登録済み初回計画は変更できない")
             continue
         if phase in gates:
@@ -355,7 +368,7 @@ def begin(conn, root, args, plans, attempts, rules, target_inputs, target_checks
         for other in plan["batch"]:
             if current_cases(root, plans[other], other, rules) != plans[other]["cases"]:
                 raise ValueError("初回一巡前に試験の入力・手順・期待結果が変更された")
-        if files != plan["baseline"]:
+        if not same_file_versions(root, plan["baseline"], files):
             raise ValueError("初回一巡前に固定したファイルが変更された")
     command = None
     if args.command == "test-run":
@@ -368,6 +381,12 @@ def begin(conn, root, args, plans, attempts, rules, target_inputs, target_checks
         raise ValueError(f"{key} の対象 ID {target} を start で照合する")
     if target_inputs:
         files.update(target_inputs)
+        ledger = LEDGER.as_posix()
+        if ledger in target_inputs:
+            observed = baseline(root, [ledger])
+            if not same_file_versions(root, {ledger: target_inputs[ledger]}, observed):
+                raise ValueError("対象資料の課題管理表が着手時から変更された")
+            files.update(observed)
     data = {
         "at": now(),
         "version": required(args.version, "対象版"),
@@ -441,7 +460,7 @@ def condition_change(root, plan, run, rules, work=None):
         current = current_cases(root, plan, run.phase, rules)
         if current[run.case] != run.start["case"]:
             return "ケースの手順・入力・期待結果が試行開始時と異なる"
-        if baseline(root, run.start["baseline"]) != run.start["baseline"]:
+        if not unchanged_baseline(root, run.start["baseline"]):
             return "固定ファイルが試行開始時と異なる"
         work = (run.start.get("external") or {}).get("work_id", work)
         if work:

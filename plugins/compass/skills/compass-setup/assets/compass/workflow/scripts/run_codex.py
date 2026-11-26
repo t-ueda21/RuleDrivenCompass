@@ -18,7 +18,8 @@ sys.dont_write_bytecode = True
 POSTFLIGHT = Path(__file__).resolve().parents[1] / "postflight"
 sys.path.insert(0, str(POSTFLIGHT / "scripts"))
 from report import (
-    ISSUE_ID, first_pending, parse_json, phase_action, project_root, recommend, render, selected_issue, validate_report, work_state,
+    ISSUE_ID, customer_question, first_pending, needs_question, parse_json, phase_action, project_root, recommend,
+    render, selected_issue, validate_report, work_state,
 )
 
 
@@ -79,6 +80,9 @@ def main(argv=None) -> int:
         context = f"未完了課題 {len(pending)} 件。"
         if pending:
             context += "台帳に基づく次の操作の候補 " + json.dumps([recommend(row) for row in pending], ensure_ascii=False)
+            unasked = [customer_question(row) for row in pending if needs_question(row)]
+            if unasked:
+                context += " 未照会の顧客判断はresultで利用者に直接質問する。 " + json.dumps(unasked, ensure_ascii=False)
         context += " 次の工程操作 " + phase_action(phase) if phase else " 未完了工程の登録なし。"
     except (OSError, ValueError):
         context = "開始時点の案件台帳を読み取れなかった。"
@@ -122,12 +126,16 @@ def main(argv=None) -> int:
         validate_report(report, pending, phase)
     except (ValueError, RecursionError) as error:
         action = f"作業 ID {work} の既存の差分・実行記録から最終報告を作成する。"
+        unknown = "元の依頼の達成状況"
         if pending:
-            action = recommend(first_pending(pending))
+            row = first_pending(pending)
+            action = recommend(row)
+            if needs_question(row):
+                unknown += "。\n" + customer_question(row)
         elif phase:
             action = phase_action(phase)
         return failure("Codex の実行後、最終報告を確定できなかった。", f"最終報告の検証結果　{error}",
-                       "元の依頼の達成状況", action)
+                       unknown, action)
     if pending:
         report["next_action"] = recommend(selected_issue(report["next_action"].strip(), pending))
     print(render(report))

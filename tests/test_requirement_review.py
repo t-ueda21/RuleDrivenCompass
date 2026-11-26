@@ -65,6 +65,23 @@ class RequirementReviewTests(InstalledBookingProject):
         return self.gate(work, PHASE, "finish", "--document", path, "--evidence", path,
                          "--review", "confirmed", expected=expected)
 
+    def test_user_scenario_accepts_current_and_legacy_labels_without_a_drawing(self):
+        path = self.document()
+        source = path.read_text(encoding="utf-8")
+        title = "## ユースケースと図（補足）"
+        section_start = source.index(title)
+        section_end = source.index("\n\n## ", section_start)
+        current = ("利用場面・要件 ID", "利用者・開始条件", "通常の操作", "条件によって変わる操作・結果", "利用者が確認する結果", "図・参照先")
+        legacy = ("ユースケース・要件 ID", "アクター・開始条件", "前提・基本フロー", "代替・例外フロー", "事後条件", "ユースケース図・参照先")
+        for headers, expected in ((current, 0), (legacy, 0), (legacy[::-1], 1)):
+            with self.subTest(headers=headers):
+                row = "| 予約取消 R-12 | 予約者・受取日時が確定 | 予約を取り消す | 期限後は受付終了 | 取消結果が表示される | 文章で確認 |"
+                table = "\n".join(("| " + " | ".join(headers) + " |", "| --- | --- | --- | --- | --- | --- |", row))
+                path.write_text(source[:section_start] + title + "\n\n" + table + source[section_end:], encoding="utf-8")
+                result = self.check(path, expected=expected)
+                if expected:
+                    self.assertIn("列見出し", result)
+
     def test_missing_requirement_among_valid_source_targets_holds_review(self):
         source = (SOURCE[0], SOURCE[1], "R-12、[R-999](#R-12)", SOURCE[3])
         path = self.document(sources=(source,))
@@ -169,7 +186,7 @@ class RequirementReviewTests(InstalledBookingProject):
 
     def decide_notification(self, ticket):
         self.event(ticket, "decide", {"確認先": "業務責任者", "回答・決定内容": "取消通知は今回の対象外。",
-                   "判断根拠・参照先": "運用会議で既存の通知を継続すると決定。"})
+                   "判断根拠・参照先": "運用会議で既存の通知を継続すると決定。"}, "--answer-quote", "取消は既存の通知で継続してください。")
 
     def test_closed_decision_requires_updating_the_pending_original_item(self):
         self.register_notification("Q-085")
@@ -200,9 +217,9 @@ class RequirementReviewTests(InstalledBookingProject):
         self.assertIn("Q-085", self.finish(path, expected=1))
         self.decide_notification("Q-085")
         self.assertIn("通過", self.finish(path))
-        # An older manually repaired ledger can have a decision label but lack its evidence.
-        self.log.write_text(self.log.read_text(encoding="utf-8").replace(
-            "運用会議で既存の通知を継続すると決定。", "<!-- 出所欠落 -->"), encoding="utf-8")
+        self.event("Q-085", "reopen", {}, "--reason", "対象外と判断した根拠を再確認する。")
+        self.event("Q-085", "decide", {"確認先": "業務責任者", "回答・決定内容": "取消通知は今回の対象外。",
+                   "判断根拠・参照先": "<!-- 出所欠落 -->"}, "--answer-quote", "取消通知は対象外です。", expected=1)
         self.assertIn("Q-085", self.finish(path, expected=1))
 
     def test_reopening_the_only_exclusion_evidence_holds_status_and_downstream_entry(self):

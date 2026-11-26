@@ -4,6 +4,8 @@
 
 表の順序は本番の９工程。試作では要件定義、実装、総合試験の Skill とテンプレートを共用する。連続する作業範囲は、作業前 Skill が示す開発区分ごとの工程順に沿って選ぶ。
 
+公開済みの版を改訂する場合は[変更管理 Skill](../change-control/SKILL.md)を併用する。影響する工程は既存の設計書・図・試験書・利用資料を改訂し、対象外の工程はその理由を変更影響記録に残す。
+
 要件定義で画面を新設・変更する場合は、[画面試作 Skill](requirements-definition/screen-prototype/SKILL.md) を併用する。
 
 | 工程 | Skill | 成果物テンプレート |
@@ -20,7 +22,7 @@
 
 ## テンプレートの利用
 
-基本設計・詳細設計では[設計図の読み方と作成基準](../../documents/design-diagrams.md)を適用する。詳細設計のDB変更には[DB設計付表](detailed-design/references/database-design-template.md)を使用する。
+図を使うときは[工程と読者に合わせた図の作成基準](../../documents/design-diagrams.md)を適用する。要件定義では利用者の操作と結果、基本設計では対象範囲と連携、詳細設計では実装と試験に必要な内部処理を示す。詳細設計のDB変更には[DB設計付表](detailed-design/references/database-design-template.md)を使用する。
 
 試験で予期しない結果が出たら、[単体の不具合分析](unit-testing/unit-defects/SKILL.md)、[結合の不具合分析](integration-testing/integration-defects/SKILL.md)、[総合の不具合分析](system-testing/system-defects/SKILL.md)から該当するSkillを選ぶ。各工程で専用の不具合管理表を使用する。同一原因による工程間の関連は代表 D-ID を参照する。
 

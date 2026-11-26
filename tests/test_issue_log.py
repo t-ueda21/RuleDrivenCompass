@@ -4,11 +4,13 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from textwrap import dedent
 
@@ -21,15 +23,29 @@ BASE = {
     "判定時点": "完了前", "共有範囲": "顧客共有", "顧客向け確認事項": "同時予約は先着順ですか？",
     "顧客向け回答期限": "2026-11-27",
 }
-ANSWER = {"回答・決定内容": "受付順。議事録の社内注記あり", "判断根拠・参照先": "11/22 議事録 #4",
+DELIVERY = ["--reason", "予約担当チャットの同時予約についての質問"]
+REPLY = ["--answer-quote", "同時予約は受付順でお願いします。"]
+ANSWER = {"確認先": "業務責任者", "回答・決定内容": "受付順。議事録の社内注記あり", "判断根拠・参照先": "11/22 議事録 #4",
           "顧客向け決定内容": "同時予約は受付順で確定します。"}
 PROOF = {"反映先": "要件 B-1", "反映確認・証跡": "B-1 と確認試験の一致を確認",
          "顧客向け反映先": "予約仕様 B-1"}
+VISIBLE = ("課題 ID", "発生フェーズ", "状態", "確認事項", "確認先", "確認日", "回答・決定日",
+           "回答・決定内容", "判断根拠・参照先", "反映先", "反映確認・証跡", "影響する項目・範囲（補足）",
+           "次の確認・対応予定（補足）")
+LEGACY_CURRENT = (*VISIBLE, "作業 ID", "判断区分", "決定責任者", "判定工程", "判定時点", "共有範囲",
+                  "顧客向け確認事項", "顧客向け決定内容", "顧客向け回答期限", "顧客向け反映先", "確認版")
+LEGACY_HISTORY = ("課題 ID", "記録日", "操作", "記録者", "操作理由", "操作 ID", "入力SHA-256", *LEGACY_CURRENT[1:])
 
 
 def table(columns, rows):
     lines = [columns, ["---"] * len(columns), *rows]
     return "\n".join("| " + " | ".join(row) + " |" for row in lines) + "\n"
+
+
+def legacy_document(current, events):
+    def section(columns, records):
+        return table(columns, [[row.get(col, "") for col in columns] for row in records])
+    return "## 課題一覧\n\n" + section(LEGACY_CURRENT, current) + "\n## 意思決定履歴\n\n" + section(LEGACY_HISTORY, events)
 
 
 class IssueLogTests(unittest.TestCase):
@@ -43,9 +59,9 @@ class IssueLogTests(unittest.TestCase):
 
     def command(self, operation, *, qid="Q-001", fields=None, actor="記録担当", extra=(), ok=True):
         args = [sys.executable, "-B", str(SCRIPT), operation, "--project", str(self.project)]
-        if operation != "show":
+        if operation not in {"show", "compact"}:
             args += ["--actor", actor, "--date", "2026-11-22"]
-        if qid:
+        if qid and operation != "compact":
             args += ["--id", qid]
         if fields is not None:
             with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.project,
@@ -74,19 +90,230 @@ class IssueLogTests(unittest.TestCase):
         return self.command("register", fields={**BASE, **changes})
 
     def decide(self):
-        self.command("ask", fields={"確認先": "業務責任者"})
-        self.command("decide", fields=ANSWER)
+        self.command("ask", fields={"確認先": "業務責任者"}, extra=DELIVERY)
+        self.command("decide", fields=ANSWER, extra=REPLY)
 
     def test_missing_ledger_is_empty_and_read_only(self):
         self.assertEqual(self.read(), [[], []])
         self.assertFalse(self.path.exists())
 
+    def test_customer_registration_or_proposal_is_not_an_answer(self):
+        self.register()
+        self.command("ask", fields={"確認先": "業務責任者"}, ok=False)
+        invented = {"確認先": "業務責任者", "回答・決定内容": "先着順にする",
+                    "判断根拠・参照先": "設計担当の推奨案"}
+        self.command("decide", fields=invented, ok=False)
+        self.command("decide", fields={**invented, "判断区分": "開発判断"}, ok=False)
+        self.assertEqual([e["操作"] for e in self.read()[1]], ["登録"])
+
+    def test_customer_reply_already_given_can_be_used_without_inventing_an_inquiry(self):
+        self.register()
+        quote = "予約が同時なら、受付番号の小さい方を優先して。"
+        fields = {"確認先": "業務責任者", "回答・決定内容": "受付番号昇順を採用",
+                  "判断根拠・参照先": "対象案件の依頼文・業務責任者の第2段落"}
+        self.command("decide", fields=fields, extra=["--answer-quote", quote])
+        self.command("decide", fields=fields, extra=["--answer-quote", quote])
+        current, history = self.read()
+        self.assertEqual([e["操作"] for e in history], ["登録", "決定"])
+        row = current[0]
+        self.assertEqual((row["状態"], row["確認先"], row["確認日"]), ("対応待ち", "業務責任者", ""))
+        self.assertIn(quote, history[-1]["操作理由"])
+        self.assertNotIn(quote, self.path.read_text(encoding="utf-8"))
+        self.assertEqual(fields["判断根拠・参照先"], row["判断根拠・参照先"])
+        self.assertEqual(row["回答・決定内容"], fields["回答・決定内容"])
+
+    def test_addressing_a_question_does_not_authorize_a_customer_decision(self):
+        self.register()
+        contact = {"確認先": "業務責任者"}
+        self.command("ask", fields=contact, extra=["--reason", "この会話でQ-001の確認事項を質問"])
+        self.command("decide", fields=ANSWER, ok=False)
+        self.command("decide", fields={**ANSWER, "確認先": "Codex"}, extra=["--answer-quote", "受付順"], ok=False)
+        row = self.read()[0][0]
+        self.assertEqual((row["状態"], row["回答・決定日"]), ("確認待ち", ""))
+
+    def test_customer_reclassification_needs_received_delegation_or_matching_primary_text(self):
+        self.register()
+        delegated = {"判断区分": "開発判断", "決定責任者": "設計担当"}
+        opts = ["--reason", "予約責任者の依頼・第2段落"]
+        self.command("update", fields=delegated, extra=opts, ok=False)
+        self.command("update", fields={**delegated, "確認先": "予約責任者"}, extra=[
+            *opts, "--source-quote", "同時刻の処理順は設計担当に任せる。"])
+        self.command("decide", fields={"回答・決定内容": "受付番号昇順", "判断根拠・参照先": "番号採番の設計"})
+        current, events = self.read()
+        self.assertIn("設計担当に任せる", events[1]["操作理由"])
+        self.assertNotIn("設計担当に任せる", self.path.read_text(encoding="utf-8"))
+        self.assertEqual(current[0]["状態"], "対応待ち")
+        rule = "受付番号には値が重複しない整数を用いる。"
+        (self.project / "受付仕様.md").write_text(rule, encoding="utf-8")
+        self.command("register", qid="Q-002", fields={**BASE, "確認事項": "受付番号が重複するか"})
+        fixed = {"判断区分": "事実確認", "決定責任者": "開発側"}
+        proof = ["--reason", "受付仕様で一意性が確定済み", "--evidence", "受付仕様.md", "--source-quote"]
+        self.command("update", qid="Q-002", fields=fixed, extra=[*proof, "受付番号は重複する"], ok=False)
+        self.command("update", qid="Q-002", fields=fixed, extra=[*proof, rule])
+        row = self.read()[0][1]
+        self.assertEqual(row["判断区分"], "事実確認")
+        self.assertIn("受付仕様.md", row["判断根拠・参照先"])
+        self.assertIn(rule, self.read()[1][-1]["操作理由"])
+        self.assertNotIn(rule, self.path.read_text(encoding="utf-8"))
+
+        self.command("update", fields={"判断区分": "顧客判断"}, extra=["--reason", "業務承認が必要と判明"], ok=False)
+        self.command("reopen", fields={"判断区分": "顧客判断"}, extra=["--reason", "業務承認が必要と判明"])
+        row = self.read()[0][0]
+        self.assertEqual((row["状態"], row["確認日"], row["回答・決定内容"]), ("未照会", "", ""))
+
+    def test_question_evidence_and_reply_need_more_than_a_hidden_or_unknown_value(self):
+        self.register()
+        contact = {"確認先": "業務責任者"}
+        for value in ("<!-- 送信済み -->", "未回答", "推測"):
+            with self.subTest(value=value):
+                self.command("ask", fields=contact, extra=["--reason", value], ok=False)
+                self.command("decide", fields=ANSWER, extra=["--answer-quote", value], ok=False)
+        self.assertEqual([e["操作"] for e in self.read()[1]], ["登録"])
+        self.command("decide", fields={**ANSWER, "回答・決定内容": "未回答の期限は3営業日"},
+                     extra=["--answer-quote", "未回答が3営業日続いた場合に通知してください。"])
+
+    def test_register_with_only_visible_fields_through_completion(self):
+        fields = {"発生フェーズ": "設計", "確認事項": "開始時刻"}
+        self.command("register", qid="", fields=fields)
+        self.command("register", qid="", fields=fields)
+        self.command("ask", fields={"確認先": "担当者"}, extra=DELIVERY)
+        self.command("decide", fields={"回答・決定内容": "9時に開始", "判断根拠・参照先": "担当の推定"}, ok=False)
+        self.command("decide", fields={"判断区分": "事実確認", "回答・決定内容": "9時に開始", "判断根拠・参照先": "合意記録"})
+        self.command("reflect", fields={"反映先": "利用案内", "反映確認・証跡": "開始時刻を照合"})
+        current, events = self.read()
+        self.assertEqual([e["操作"] for e in events], ["登録", "照会", "決定", "反映"])
+        self.assertEqual((current[0]["状態"], current[0]["作業 ID"], current[0]["共有範囲"]), ("完了", "", "内部限定"))
+        source = self.path.read_text(encoding="utf-8")
+        self.assertEqual([line.strip("| ").split(" | ") for line in source.splitlines() if line.startswith("| 課題 ID")],
+                         [list(VISIBLE)])
+        self.assertNotIn("## 意思決定履歴", source)
+
+    def test_digest_matches_only_exact_explicit_conversion(self):
+        row = {"課題 ID": "Q-001", "状態": "未照会", **BASE}
+        self.path.write_bytes(legacy_document([row], []).encode())
+        digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.command("compact")
+        converted = self.path.read_bytes()
+        test = ("from pathlib import Path; import issue_log, sys; "
+                "print(issue_log.matches_compacted_digest(Path(sys.argv[1]), sys.argv[2]))")
+        def matches():
+            result = subprocess.run([sys.executable, "-B", "-c", test, str(self.path), digest],
+                                    env={**self.env, "PYTHONPATH": str(SCRIPT.parent)}, capture_output=True,
+                                    encoding="utf-8", check=True, timeout=30)
+            return result.stdout.strip() == "True"
+        self.assertTrue(matches())
+        self.path.write_bytes(converted + b"\nNew note.\n")
+        self.assertFalse(matches())
+        self.path.write_bytes(converted)
+        self.command("update", fields={"共有範囲": "内部限定"}, extra=["--reason", "共有の取消"])
+        self.assertFalse(matches())
+        self.path.write_bytes(converted)
+        self.command("show", ok=False)
+        self.assertFalse(matches())
+
+    def test_explicit_compact_preserves_legacy_revision_notes_and_encoding(self):
+        row = {"課題 ID": "Q-001", "状態": "未照会", **BASE}
+        item = {**row, "操作": "登録", "記録者": "担当者", "記録日": "2026-10-03"}
+        legacy = legacy_document([row], [item]).replace("## 意思決定履歴\n", "## 意思決定履歴\n\n会議メモを保管する。\n")
+        original = (legacy + "\n## 次回\n\n日程は未定。").replace("\n", "\r\n").encode("utf-8-sig")
+        self.path.write_bytes(original)
+        old = self.read()
+        revision = json.loads(self.command("show").stdout)["revision"]
+        self.assertEqual(json.loads(self.command("compact").stdout), {"current": 1, "history": 1})
+        compact = self.path.read_bytes()
+        self.assertEqual(self.read(), old)
+        self.assertEqual(json.loads(self.command("show").stdout)["revision"], revision)
+        rendered = compact.decode("utf-8-sig")
+        self.assertTrue(compact.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn("\n", rendered.replace("\r\n", ""))
+        self.assertTrue(rendered.endswith("## 次回\r\n\r\n日程は未定。"))
+        self.assertIn("会議メモを保管する。", rendered)
+        self.assertNotIn("意思決定履歴", rendered)
+        self.assertNotIn("店舗責任者", rendered)
+        self.assertNotIn("顧客向け", rendered)
+        self.command("compact")
+        self.assertEqual(self.path.read_bytes(), compact)
+        self.assertTrue(self.path.with_name("phase-gates.sqlite3").is_file())
+
+    def test_missing_or_foreign_database_and_missing_markdown_are_detected(self):
+        self.register()
+        db = self.path.with_name("phase-gates.sqlite3")
+        self.assertTrue(db.is_file())
+        original = self.path.read_bytes()
+        saved = db.read_bytes()
+        db.unlink()
+        self.command("show", ok=False)
+        self.command("update", fields={"判定工程": "release"}, extra=["--reason", "改定"], ok=False)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.path.unlink()
+        self.register(確認事項="別案件の決定")
+        foreign = self.path.read_bytes()
+        self.path.write_bytes(original)
+        self.command("compact", ok=False)
+        self.assertEqual(self.path.read_bytes(), original)
+        db.write_bytes(saved)
+        self.assertEqual(self.read()[0][0]["確認事項"], BASE["確認事項"])
+        self.path.write_bytes(foreign)
+        self.command("show", ok=False)
+        self.path.unlink()
+        self.command("register", fields=BASE, ok=False)
+        self.assertFalse(self.path.exists())
+
+    def test_managed_heading_is_visible_and_cannot_match_the_old_unversioned_section(self):
+        self.register()
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        heading = next(line for line in lines if line.startswith("## 課題一覧"))
+        self.assertEqual(re.sub("<!--.*?-->", "", heading).strip(), "## 課題一覧")
+        # The 0.8 reader/writer recognizes only an exact H2 title (ignoring Markdown closing hashes).
+        old_name = re.sub(r"\s+#+$", "", re.fullmatch(r"^ {0,3}##\s+(.+?)\s*$", heading)[1])
+        self.assertNotEqual(old_name, "課題一覧")
+        self.assertIn("rdc-issue-log:v1:", heading)
+        self.assertEqual(json.loads(self.command("show").stdout)["current"][0]["作業 ID"], "booking")
+
+    def test_corrupt_store_is_a_readable_error_for_gate_and_report_callers(self):
+        self.register()
+        database = self.path.with_name("phase-gates.sqlite3")
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("ALTER TABLE issue_log_revisions RENAME COLUMN token TO broken")
+        code = ("from issue_log import read_ledger; from pathlib import Path; import sys\n"
+                "try: read_ledger(Path(sys.argv[1]))\n"
+                "except ValueError as error: print(error)\n"
+                "else: sys.exit(1)\n")
+        result = subprocess.run([sys.executable, "-B", "-c", code, str(self.path)],
+                                env={**self.env, "PYTHONPATH": str(SCRIPT.parent)},
+                                capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("phase-gates.sqlite3", result.stdout)
+
+    def test_empty_project_compact_does_not_create_a_ledger(self):
+        self.command("compact", ok=False)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.path.with_name("phase-gates.sqlite3").exists())
+
+    def test_equal_registrations_in_independent_projects_cannot_exchange_databases(self):
+        self.register()
+        first = self.path.with_name("phase-gates.sqlite3").read_bytes()
+        other = IssueLogTests()
+        other.setUp()
+        self.addCleanup(other.doCleanups)
+        other.register()
+        self.assertEqual(self.read(), other.read())
+        other.path.with_name("phase-gates.sqlite3").write_bytes(first)
+        other.command("show", ok=False)
+
+    def test_legacy_final_table_without_a_line_ending_stays_without_a_line_ending(self):
+        row = {"課題 ID": "Q-001", "状態": "未照会", **BASE}
+        event = {**row, "記録日": "2026-11-22", "操作": "登録", "記録者": "担当者"}
+        self.path.write_bytes(legacy_document([row], [event]).rstrip("\n").encode())
+        self.command("compact")
+        self.assertFalse(self.path.read_bytes().endswith((b"\r", b"\n")))
+
     def test_customer_lifecycle_and_immutable_snapshots(self):
         self.register()
         self.assertEqual(self.read()[0][0]["状態"], "未照会")
         self.assertEqual(self.read()[0][0]["確認日"], "")
-        self.command("ask", fields={"確認先": "業務責任者"})
-        self.command("decide", fields=ANSWER)
+        self.command("ask", fields={"確認先": "業務責任者"}, extra=DELIVERY)
+        self.command("decide", fields=ANSWER, extra=REPLY)
         current, history = self.read()
         self.assertEqual([r["状態"] for r in history], ["未照会", "確認待ち", "対応待ち"])
         self.assertEqual(history[1]["顧客向け決定内容"], "")
@@ -109,8 +336,8 @@ class IssueLogTests(unittest.TestCase):
 
     def test_date_only_cli_and_markdown_fields_do_not_invent_a_time(self):
         registered = json.loads(self.register().stdout)
-        asked = json.loads(self.command("ask", fields={"確認先": "業務責任者"}).stdout)
-        decided = json.loads(self.command("decide", fields=ANSWER, extra=["--date", "2026-11-23"]).stdout)
+        asked = json.loads(self.command("ask", fields={"確認先": "業務責任者"}, extra=DELIVERY).stdout)
+        decided = json.loads(self.command("decide", fields=ANSWER, extra=[*REPLY, "--date", "2026-11-23"]).stdout)
         shown = json.loads(self.command("show").stdout)
         markdown = re.sub(r"<!--.*?-->", "", self.path.read_text(encoding="utf-8"))
         for name, actual, expected in (
@@ -122,9 +349,10 @@ class IssueLogTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertEqual(actual, expected)
-        for expected in ("2026/11/22", "2026/11/23", "2026/11/27"):
+        for expected in ("2026/11/22", "2026/11/23"):
             with self.subTest(markdown=expected):
                 self.assertIn(f"| {expected} |", markdown)
+        self.assertNotIn("2026/11/27", markdown)
         self.assertNotIn("00:00", markdown)
 
     def test_timestamp_deadline_rolls_over_in_japan_and_retains_its_exact_source(self):
@@ -149,9 +377,9 @@ class IssueLogTests(unittest.TestCase):
         for text in (registered["顧客向け回答期限"], shown["history"][0]["顧客向け回答期限"]):
             with self.subTest(display=text):
                 self.assertEqual(text, "2026/11/28 00:05")
-        self.assertIn("| 2026/11/28 00:05 |", markdown)
+        self.assertNotIn("2026/11/28 00:05", markdown)
         self.assertNotIn(exact, markdown)
-        self.assertIn(prose_display, markdown)
+        self.assertNotIn(prose_display, markdown)
 
     def test_deadline_dates_within_prose_keep_urls_and_round_trip_exact_time(self):
         source = "2026-11-22T16:02:30Zまでに回答。次回は2026-12-01（資料 https://example.jp/2026-11-22）。"
@@ -159,7 +387,7 @@ class IssueLogTests(unittest.TestCase):
         fields = {**BASE, "顧客向け回答期限": source}
         options = ["--operation-id", "deadline"]
         creation = self.command("register", fields=fields, extra=options)
-        self.command("ask", fields={"確認先": "担当者"})
+        self.command("ask", fields={"確認先": "担当者"}, extra=DELIVERY)
         before = self.path.read_bytes()
         self.command("register", fields=fields, extra=[*options, "--date", "2026/11/22"])
         self.command("register", fields={**fields, "顧客向け回答期限": source.replace(":30Z", ":31Z")},
@@ -170,23 +398,19 @@ class IssueLogTests(unittest.TestCase):
         self.assertEqual(json.loads(creation.stdout)["顧客向け回答期限"], expected)
         self.assertEqual([event["顧客向け回答期限"] for event in shown["history"]], [expected, expected])
         markdown = self.path.read_text(encoding="utf-8")
-        self.assertIn(f"| {expected} |", re.sub(r"<!--.*?-->", "", markdown))
+        self.assertNotIn(expected, markdown)
         for hidden in re.findall(r"<!--(.*?)-->", markdown):
             self.assertNotIn("回答", hidden)
             self.assertNotIn("https", hidden)
 
     def test_legacy_iso_hash_revision_and_history_survive_slash_date_replay(self):
-        template = SCRIPT.parents[2] / "workflow/issue-tracking/references/template.md"
-        headings = [line.strip("| ").split(" | ") for line in template.read_text(encoding="utf-8").splitlines()
-                    if line.startswith("| 課題 ID |")]
-        current = dict.fromkeys(headings[0], "") | BASE | {"課題 ID": "Q-001", "状態": "未照会"}
+        current = dict.fromkeys(LEGACY_CURRENT, "") | BASE | {"課題 ID": "Q-001", "状態": "未照会"}
         payload = ["register", "記録担当", "2026-11-22", "", BASE, []]
         signature = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        event = dict.fromkeys(headings[1], "") | current | {
+        event = dict.fromkeys(LEGACY_HISTORY, "") | current | {
             "操作": "登録", "記録日": "2026-11-22", "記録者": "記録担当", "操作 ID": "old-key", "入力SHA-256": signature,
         }
-        legacy = ("## 課題一覧\n\n" + table(headings[0], [[current[col] for col in headings[0]]])
-                  + "\n## 意思決定履歴\n\n" + table(headings[1], [[event[col] for col in headings[1]]]))
+        legacy = legacy_document([current], [event])
         self.path.write_bytes(legacy.encode())
         revision = hashlib.sha256(json.dumps([current, [event]], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         shown = json.loads(self.command("show").stdout)
@@ -195,9 +419,10 @@ class IssueLogTests(unittest.TestCase):
         self.command("register", fields={**BASE, "顧客向け回答期限": "2026/11/27"},
                      extra=["--operation-id", "old-key", "--date", "2026/11/22"])
         self.assertEqual(self.path.read_bytes(), legacy.encode())
-        self.command("ask", fields={"確認先": "担当者"}, extra=["--if-revision", revision, "--date", "2026/11/23"])
+        self.command("ask", fields={"確認先": "担当者"}, extra=[*DELIVERY, "--if-revision", revision, "--date", "2026/11/23"])
         changed = self.path.read_bytes()
-        self.assertIn(legacy.encode().splitlines(keepends=True)[-1], changed)
+        self.assertEqual(self.read()[1][0], event)
+        self.assertNotIn("意思決定履歴", changed.decode())
         for invalid in ("2026-11-22", "2026/02/29", "2026/11/24 00:00"):
             with self.subTest(invalid=invalid):
                 self.command("update", fields={"顧客向け回答期限": "審査会まで"},
@@ -205,7 +430,7 @@ class IssueLogTests(unittest.TestCase):
                 self.assertEqual(self.path.read_bytes(), changed)
         self.assertEqual([row["記録日"] for row in self.read()[1]], ["2026-11-22", "2026-11-23"])
 
-    def test_legacy_timestamp_deadline_retains_its_original_cell_when_history_gains_columns(self):
+    def test_legacy_timestamp_deadline_retains_its_original_value_after_migration(self):
         deadline = "2026-11-27T23:52:44-05:00"
         fields = {**BASE, "顧客向け回答期限": deadline}
         current = {"課題 ID": "Q-001", "状態": "未照会", **fields}
@@ -220,16 +445,16 @@ class IssueLogTests(unittest.TestCase):
         self.assertEqual([row["顧客向け回答期限"] for row in [*current_rows, *history]], [deadline] * 3)
         shown = json.loads(self.command("show").stdout)
         self.assertEqual([row["顧客向け回答期限"] for row in shown["history"]], ["2026/11/28 13:52"] * 2)
-        lines = self.path.read_text(encoding="utf-8").splitlines()
-        self.assertIn(f"| {deadline} |", next(line for line in lines if " | 登録 | " in line))
-        new_snapshot = next(line for line in lines if " | 更新 | " in line)
-        self.assertIn("| 2026/11/28 13:52 |", re.sub(r"<!--.*?-->", "", new_snapshot))
+        self.assertNotIn(deadline, self.path.read_text(encoding="utf-8"))
 
     def test_edited_timestamp_or_arbitrary_hidden_deadline_fails_before_output(self):
         source = "2026-11-27T15:05:59.123456Z"
-        self.register(顧客向け回答期限=source)
-        original = self.path.read_text(encoding="utf-8")
-        self.assertIn("2026/11/28 00:05", original)
+        # Older Markdown encoded the original timestamp alongside its human-readable deadline.
+        row = {"課題 ID": "Q-001", "状態": "未照会", **BASE,
+               "顧客向け回答期限": f"2026/11/28 00:05<!--rdc-date:{source}-->"}
+        original = legacy_document([row], [{**row, "操作": "登録", "記録者": "担当者", "記録日": "2026/11/22"}])
+        self.path.write_bytes(original.encode())
+        self.assertEqual(self.read()[1][0]["顧客向け回答期限"], source)
         for label, tampered in (("表示時刻", original.replace("2026/11/28 00:05", "2026/11/28 00:06")),
                                 ("元の日時", original.replace(source, "非公開の検討理由"))):
             with self.subTest(label=label):
@@ -292,7 +517,7 @@ class IssueLogTests(unittest.TestCase):
         self.command("register", fields=BASE)
         self.decide()
         before = self.path.read_bytes()
-        self.command("decide", fields=ANSWER)
+        self.command("decide", fields=ANSWER, extra=REPLY)
         self.assertEqual(self.path.read_bytes(), before)
         self.command("register", fields={**BASE, "確認事項": "別の事項"}, ok=False)
         self.command("decide", fields={**ANSWER, "回答・決定内容": "逆順"}, ok=False)
@@ -301,9 +526,9 @@ class IssueLogTests(unittest.TestCase):
 
     def test_incomplete_forged_or_external_evidence_cannot_complete(self):
         self.register()
-        self.command("ask", fields={"確認先": "業務責任者"})
+        self.command("ask", fields={"確認先": "業務責任者"}, extra=DELIVERY)
         self.command("decide", fields={"回答・決定内容": "受付順", "判断根拠・参照先": "未確認（回答待ち）"}, ok=False)
-        self.command("decide", fields=ANSWER)
+        self.command("decide", fields=ANSWER, extra=REPLY)
         original = self.path.read_bytes()
         for opts in ([], ["--evidence", "no-file"], ["--evidence", str(SCRIPT)],
                      ["--evidence", ".compass/records/issue-log.md"]):
@@ -329,7 +554,7 @@ class IssueLogTests(unittest.TestCase):
         self.assertEqual([(h["操作"], h["回答・決定内容"]) for h in history[:2]],
                          [("引継ぎ", "旧回答"), ("再検討", "")])
         updated = self.path.read_text(encoding="utf-8")
-        self.assertTrue(updated.startswith(header))
+        self.assertTrue(updated.startswith(header.removesuffix("## 課題一覧\n\n")))
         self.assertIn(tail, updated)
 
     def test_thirteen_column_and_custom_fields_preserve_escaped_text_and_metadata(self):
@@ -428,7 +653,7 @@ class IssueLogTests(unittest.TestCase):
         code = ("import issue_log,os,sys\nfrom pathlib import Path\n"
                 "issue_log.replace_document=lambda *args: os._exit(61)\n"
                 "issue_log.main(['ask','--project',sys.argv[1],'--id','Q-001','--actor','記録担当',"
-                "'--fields',sys.argv[2]])")
+                "'--reason','予約担当チャットの同時予約についての質問','--fields',sys.argv[2]])")
         data = self.project / "ask.json"
         data.write_text(json.dumps({"確認先": "店舗責任者"}), encoding="utf-8")
         result = subprocess.run([sys.executable, "-B", "-c", code, str(self.project), str(data)],
@@ -436,15 +661,44 @@ class IssueLogTests(unittest.TestCase):
                                 capture_output=True, encoding="utf-8", timeout=30)
         self.assertEqual(result.returncode, 61, result.stderr)
         self.assertEqual(self.path.read_bytes(), before)
-        self.command("ask", fields={"確認先": "店舗責任者"})
+        self.command("ask", fields={"確認先": "店舗責任者"}, extra=DELIVERY)
         self.assertEqual([e["操作"] for e in self.read()[1]], ["登録", "照会"])
+
+    def test_crash_after_markdown_replace_recovers_the_published_event_once(self):
+        self.register()
+        original = self.path.read_bytes()
+        fields = self.project / "ask.json"
+        fields.write_text(json.dumps({"確認先": "担当者"}), encoding="utf-8")
+        code = ("import issue_log, os, sys\n"
+                "issue_log.issue_store.published=lambda *args: os._exit(62)\n"
+                "issue_log.main(['ask','--project',sys.argv[1],'--id','Q-001','--actor','記録担当',"
+                "'--date','2026-11-22','--reason','予約担当チャットの同時予約についての質問','--fields',sys.argv[2],'--operation-id','ask-1'])")
+        result = subprocess.run([sys.executable, "-B", "-c", code, str(self.project), str(fields)],
+                                env={**self.env, "PYTHONPATH": str(SCRIPT.parent)},
+                                capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 62, result.stderr)
+        after_crash = self.read()
+        self.assertEqual([e["操作"] for e in after_crash[1]], ["登録", "照会"])
+        self.command("ask", fields={"確認先": "担当者"}, extra=[*DELIVERY, "--operation-id", "ask-1"])
+        self.assertEqual(self.read(), after_crash)
+        published = self.path.read_bytes()
+        self.path.write_bytes(original)
+        self.command("show", ok=False)
+        self.path.write_bytes(published)
+        self.command("decide", fields=ANSWER, extra=REPLY)
+        self.assertEqual([e["操作"] for e in self.read()[1]], ["登録", "照会", "決定"])
 
     def test_past_conflicting_history_cannot_be_hidden_by_a_matching_last_snapshot(self):
         self.register()
         self.decide()
         (self.project / "spec.md").write_bytes(b"B-1")
         self.command("reflect", fields=PROOF, extra=["--evidence", "spec.md"])
-        lines = self.path.read_text(encoding="utf-8").splitlines(keepends=True)
+        current, history = self.read()
+        legacy = legacy_document(current, history)
+        self.path.with_name("phase-gates.sqlite3").unlink()
+        self.path.write_bytes(legacy.encode())
+        self.assertEqual(self.read(), [current, history])
+        lines = legacy.splitlines(keepends=True)
         ask = next(i for i, line in enumerate(lines) if " | 照会 | " in line)
         decide = next(i for i, line in enumerate(lines) if " | 決定 | " in line)
         lines[ask], lines[decide] = lines[decide], lines[ask]
@@ -480,7 +734,7 @@ class IssueLogTests(unittest.TestCase):
                 "    write(path,before,content)\n"
                 "issue_log.replace_document=editor_saves\n"
                 "sys.exit(issue_log.main(['ask','--project',sys.argv[1],'--id','Q-001',"
-                "'--actor','記録担当','--fields',sys.argv[2]]))")
+                "'--actor','記録担当','--reason','予約担当チャットの同時予約についての質問','--fields',sys.argv[2]]))")
         data = self.project / "ask.json"
         data.write_text(json.dumps({"確認先": "店舗責任者"}), encoding="utf-8")
         result = subprocess.run([sys.executable, "-B", "-c", code, str(self.project), str(data)],
@@ -530,12 +784,12 @@ class IssueLogTests(unittest.TestCase):
     def test_stale_question_sharing_and_reflection_cannot_roll_back_the_current_issue(self):
         self.register()
         first_ask = {"確認先": "業務責任者"}
-        self.command("ask", fields=first_ask)
-        self.command("ask", fields={"確認先": "代理責任者"})
+        self.command("ask", fields=first_ask, extra=DELIVERY)
+        self.command("ask", fields={"確認先": "代理責任者"}, extra=DELIVERY)
         before = self.path.read_bytes()
-        self.command("ask", fields=first_ask)
+        self.command("ask", fields=first_ask, extra=DELIVERY)
         self.assertEqual(self.path.read_bytes(), before)
-        self.command("decide", fields=ANSWER)
+        self.command("decide", fields=ANSWER, extra=REPLY)
         proof = self.project / "spec.md"
         proof.write_bytes(b"v1")
         self.command("reflect", fields=PROOF, extra=["--evidence", proof.name])
@@ -554,7 +808,7 @@ class IssueLogTests(unittest.TestCase):
 
     def test_deferred_response_records_source_day_and_reason_without_another_question(self):
         self.command("register", fields=BASE, extra=["--date", "2026-11-19"])
-        self.command("ask", fields={"確認先": "店舗責任者"}, extra=["--date", "2026-11-20"])
+        self.command("ask", fields={"確認先": "店舗責任者"}, extra=[*DELIVERY, "--date", "2026-11-20"])
         fields = {"確認先": "店舗責任者", "判断根拠・参照先": "11月21日のメール 第2項",
                   "次の確認・対応予定（補足）": "店長会議の回答を待つ"}
         options = ["--date", "2026-11-21", "--reason", "店舗間の調整が必要"]
@@ -569,7 +823,7 @@ class IssueLogTests(unittest.TestCase):
         self.assertEqual(history[-1]["操作理由"], "店舗間の調整が必要")
         self.assertEqual(history[-1]["判断根拠・参照先"], "11月21日のメール 第2項")
         self.command("decide", fields={"回答・決定内容": "取消は受付順"}, ok=False)
-        self.command("decide", fields=ANSWER)
+        self.command("decide", fields=ANSWER, extra=REPLY)
         self.assertEqual([r["状態"] for r in self.read()[1]][-2:], ["確認待ち", "対応待ち"])
 
     def test_publication_uses_the_same_cross_process_lock_as_writers(self):
@@ -586,7 +840,7 @@ class IssueLogTests(unittest.TestCase):
             try:
                 self.assertEqual(holder.stdout.readline().strip(), "locked")
                 with ThreadPoolExecutor(max_workers=1) as pool:
-                    writer = pool.submit(self.command, "ask", fields={"確認先": "店舗責任者"})
+                    writer = pool.submit(self.command, "ask", fields={"確認先": "店舗責任者"}, extra=DELIVERY)
                     try:
                         with self.assertRaises(TimeoutError):
                             writer.result(timeout=0.5)

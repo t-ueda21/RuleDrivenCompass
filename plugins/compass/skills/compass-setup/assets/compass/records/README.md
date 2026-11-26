@@ -1,8 +1,10 @@
 # 課題・工程判定の記録
 
-後工程に影響する未決事項を初めて登録すると、このフォルダに `issue-log.md` が生成される。全工程の確認事項・決定・反映確認は同じ台帳に記録する。`課題一覧` は現在の状態、`意思決定履歴` は同じ課題 ID の過去の判断を示す。作業 ID、判断期限、共有範囲の指定方法は[課題管理 Skill](../workflow/issue-tracking/SKILL.md)を参照する。
+日常の課題管理表は `issue-log.md`。13列の一覧で確認事項、現在の状態、回答と反映先を確認する。CLIで登録した判断履歴と工程確認用の情報は `phase-gates.sqlite3` に保存する。案件の移動・バックアップでは、この2ファイルを一緒に扱う。過去の判断は `issue_log.py show --id Q-021` のように課題 ID で参照する。[課題管理 Skill](../workflow/issue-tracking/SKILL.md)
 
 [フェーズゲート](../documents/phase-gates.md) は、着手時の確認範囲、通過・保留の判定、理由、確認資料の版を `phase-gates.sqlite3` に作業 ID・工程ごとに記録する。判定を確認する場合はフェーズゲートの `status` を実行する。
+
+公開版を変更する場合は、`changes/<作業ID>.md` に変更内容・影響先・改訂結果を記録する。案件で管理中の同形式の資料も指定可能。判断待ちの事項には課題 ID、試験で発見した不具合には不具合 ID を参照する。[変更管理 Skill](../workflow/change-control/SKILL.md)
 
 同じ台帳に試験計画、実行 ID ごとの当初判定・再試験、同一証跡による再判定を追記する。`test-evidence/` には各試行の証跡を保存する。試験書と報告に使う初回・最終の内訳は[試験の初回記録](../documents/test-history.md)の `test-report` で参照する。
 

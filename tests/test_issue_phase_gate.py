@@ -5,10 +5,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 
@@ -98,9 +100,9 @@ class IssueGateTests(unittest.TestCase):
         })
         self.write_ledger()
 
-    def gate(self, verb, *args, expected=0):
+    def gate(self, verb, *args, expected=0, work="booking"):
         cmd = ["uv", "run", str(self.compass / "documents/scripts/check_phase_gate.py"),
-               verb, "--work-id", "booking", *map(str, args)]
+               verb, "--work-id", work, *map(str, args)]
         result = subprocess.run(cmd, env=self.env, cwd=self.project, text=True, encoding="utf-8",
                                 capture_output=True, timeout=30)
         output = result.stdout + result.stderr
@@ -231,6 +233,9 @@ class IssueGateTests(unittest.TestCase):
         output = self.finish(expected=1)
         self.assertIn("確認先", output)
         self.assertIn("回答・決定日", output)
+        row.update({"確認先": "Codex", "回答・決定日": "2026-11-21"})
+        self.write_ledger()
+        self.assertIn("確認先", self.finish(expected=1))
 
     def test_sharing_edits_leave_the_gate_valid_but_a_new_decision_needs_review(self):
         def event(operation, fields, *options):
@@ -248,7 +253,7 @@ class IssueGateTests(unittest.TestCase):
                            "決定責任者": "店舗責任者"})
         answer = {"確認先": "店舗責任者", "回答・決定内容": "前日まで無料", "判断根拠・参照先": "店舗規程"}
         applied = {"反映先": "R-12 / AC-12", "反映確認・証跡": "要件一覧と受け入れ条件を照合"}
-        event("decide", answer)
+        event("decide", answer, "--answer-quote", "前日まで無料です")
         event("reflect", applied, "--evidence", self.requirements.name)
         self.start()
         self.finish()
@@ -257,7 +262,7 @@ class IssueGateTests(unittest.TestCase):
         event("reopen", {}, "--reason", "料金規程を再検討")
         self.assertIn("未照会", self.gate("status"))
         # A second deliberation on the same day is distinct from a delayed retry of the first.
-        event("decide", answer, "--operation-id", "second-review-decision")
+        event("decide", answer, "--answer-quote", "前日まで無料です", "--operation-id", "second-review-decision")
         event("reflect", applied, "--evidence", self.requirements.name, "--operation-id", "second-review-reflection")
         self.assertIn(f"{REQUIREMENTS} 保留", self.gate("status"))
         self.assertIn("通過", self.finish())
@@ -276,6 +281,68 @@ class IssueGateTests(unittest.TestCase):
         linked["状態"] = "未照会"
         self.write_ledger()
         self.assertIn("Q-021", self.start(DESIGN, expected=1))
+
+    def compact(self):
+        result = subprocess.run([sys.executable, str(self.compass / "documents/scripts/issue_log.py"),
+                                 "compact", "--project", str(self.project)], cwd=self.project, env=self.env,
+                                text=True, encoding="utf-8", capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_compact_preserves_passed_and_held_gates_and_a_preexisting_stale_snapshot(self):
+        self.complete(self.add())
+        gate_args = ("--phase", REQUIREMENTS, "--mode", "production", "--scope", REQUIREMENTS,
+                     "--input-evidence", self.log)
+        self.gate("start", *gate_args, work="older")
+        self.gate("finish", "--phase", REQUIREMENTS, "--document", self.requirements,
+                  "--evidence", self.log, "--review", "confirmed", work="older")
+        self.add("Q-090", work="other", timing="着手前")
+        self.start(REQUIREMENTS, "--input-evidence", self.log)
+        self.finish(REQUIREMENTS, "--evidence", self.log)
+        self.gate("start", *gate_args, work="other", expected=1)
+        before = {work: self.gate("status", work=work) for work in ("booking", "other", "older")}
+        self.assertIn(f"{REQUIREMENTS} 通過", before["booking"])
+        self.assertIn("確認待ち", before["other"])
+        self.assertIn("確認した版から変更された", before["older"])
+        db = self.compass / "records/phase-gates.sqlite3"
+
+        def gate_records():
+            with closing(sqlite3.connect(db)) as conn:
+                return dict(conn.execute("SELECT work_id,value FROM phase_gates"))
+
+        saved = gate_records()
+        name = self.log.relative_to(self.project).as_posix()
+        passed = json.loads(saved["booking"])
+        self.assertEqual(passed["inputs"][name], hashlib.sha256(self.log.read_bytes()).hexdigest())
+        self.assertEqual(passed["evidence"][name], "issue-rows-v1")
+        self.compact()
+        self.assertNotEqual(passed["inputs"][name], hashlib.sha256(self.log.read_bytes()).hexdigest())
+        self.assertEqual({work: self.gate("status", work=work) for work in before}, before)
+        self.assertEqual(gate_records(), saved)
+        with self.log.open("a", encoding="utf-8") as file:
+            file.write("\n手書きの追記。\n")
+        self.assertIn("確認した版から変更された", self.gate("status"))
+
+    def test_issue_only_database_is_unregistered_but_a_foreign_or_damaged_database_is_an_error(self):
+        self.add()
+        self.compact()
+        db = self.compass / "records/phase-gates.sqlite3"
+        self.assertTrue(db.is_file())
+        self.assertIn("判定記録がない", self.gate("status"))
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TABLE test_orphan (value TEXT)")
+        self.assertIn("phase_gates", self.gate("status", expected=1))
+        db.write_bytes(b"broken database")
+        self.assertIn("保留", self.gate("status", expected=1))
+
+    def test_repeating_an_unchanged_finish_after_compaction_keeps_the_next_gate_open(self):
+        self.add("Q-090", work="other")
+        self.start()
+        self.finish(REQUIREMENTS, "--evidence", self.log)
+        self.start(DESIGN)
+        self.compact()
+        self.assertIn(f"{DESIGN} 作業中", self.gate("status"))
+        self.finish(REQUIREMENTS, "--evidence", self.log)
+        self.assertIn(f"{DESIGN} 作業中", self.gate("status"))
 
     def test_stdlib_report_reader_checks_passed_work_and_cross_work_links(self):
         row = self.add("Q-088", work="external")

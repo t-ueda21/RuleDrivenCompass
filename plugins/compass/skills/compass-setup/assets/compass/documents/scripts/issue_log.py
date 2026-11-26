@@ -19,6 +19,7 @@ from pathlib import Path, PureWindowsPath
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
+import issue_store
 from rdc_dates import DATE_TOKEN, display_date_field, display_datetime, iso_date as iso_day, jst_today
 
 
@@ -39,7 +40,9 @@ COLUMNS = (
     "作業 ID", "判断区分", "決定責任者", "判定工程", "判定時点", SHARING, "顧客向け確認事項",
     "顧客向け決定内容", DEADLINE, "顧客向け反映先", "確認版",
 )
+VISIBLE_COLUMNS = COLUMNS[:13]
 EVENT_COLUMNS = (ID, "記録日", "操作", "記録者", "操作理由", "操作 ID", "入力SHA-256", *COLUMNS[1:])
+MARKER = re.compile(r"<!-- rdc-issue-log:v1:([0-9a-f]{64}) -->")
 PHASES = (
     "investigation", "requirements-definition", "basic-design", "detailed-design", "implementation",
     "unit-testing", "integration-testing", "system-testing", "release",
@@ -61,14 +64,34 @@ REFLECTION = ("反映先", "反映確認・証跡")
 OUTCOME = ("確認先", "確認日", "回答・決定日", *DECISION, *REFLECTION, "確認版", "顧客向け決定内容", "顧客向け反映先")
 PUBLIC_TEXT = ("顧客向け確認事項", "顧客向け決定内容", DEADLINE, "顧客向け反映先")
 ALLOWED = {
-    "register": METADATA, "ask": METADATA | {"確認先"}, "reopen": METADATA,
+    "register": METADATA, "ask": METADATA | {"確認先"}, "reopen": METADATA | {"確認先"},
     "defer": METADATA | {"確認先", "判断根拠・参照先"},
     "decide": METADATA | {"確認先", *DECISION, "顧客向け決定内容", "反映先"},
     "reflect": METADATA | {*REFLECTION, "顧客向け反映先"},
-    "update": METADATA | {"顧客向け決定内容", "顧客向け反映先"},
+    "update": METADATA | {"確認先", "顧客向け決定内容", "顧客向け反映先"},
 }
 ALIASES = {"課題ID": ID, "ID": ID, "フェーズ": "発生フェーズ", "回答・決定": "回答・決定内容"}
 ISSUE_ID = re.compile(r"Q-[0-9]{3,}")
+DIRECT_REQUEST = re.compile(r"(?:[？?]|(?:ですか|ますか|でしょうか|ください|教えて|教えてほしい|お願いできるかな)[。！!]?)\s*[*_]*$")
+
+
+def question_subject(row: dict[str, str]) -> str:
+    public = row.get("顧客向け確認事項") if row.get(SHARING) == "顧客共有" else ""
+    return " ".join((public or row.get("確認事項") or "台帳の確認事項").split())
+
+
+def direct_questions(line: str):
+    # A quoted draft ("…？"と後で質問する) is still unasked.
+    for sentence in re.findall(r"[^。！？!?]+(?:[。！？!?]|$)", line):
+        if (DIRECT_REQUEST.search(sentence) and sentence.count("「") <= sentence.count("」")
+                and sentence.count("『") <= sentence.count("』")):
+            yield sentence
+
+
+def customer_question(row: dict[str, str]) -> str:
+    subject = question_subject(row)
+    question = subject if any(direct_questions(subject)) else f"「{subject}」について、どのように決定しますか？"
+    return f"{row[ID]}　{question}"
 
 
 def require_text(value: str, name: str) -> None:
@@ -176,11 +199,13 @@ class Table:
     end: int
     columns: list[str]
     rows: list[dict[str, str]]
+    heading: int | None
 
 
 def find_tables(lines: list[str]) -> dict[str, Table]:
     """Locate managed tables only, leaving the rest of the Markdown document intact."""
     heading = ""
+    heading_line = None
     seen = set()
     tables = {}
     fence = ""
@@ -199,6 +224,11 @@ def find_tables(lines: list[str]) -> dict[str, Table]:
         title = re.match(r"^ {0,3}##\s+(.+?)\s*$", line)
         if title:
             heading = re.sub(r"\s+#+$", "", title[1])
+            heading_line = i - 1
+            if heading.startswith(CURRENT + " <!-- rdc-issue-log:"):
+                if not MARKER.fullmatch(heading[len(CURRENT):].strip()):
+                    raise ValueError(issue_store.MISMATCH)
+                heading = CURRENT
             if heading in {CURRENT, HISTORY}:
                 if heading in seen:
                     raise ValueError(f"見出しが重複しています。{heading}")
@@ -233,7 +263,7 @@ def find_tables(lines: list[str]) -> dict[str, Table]:
                 raise ValueError(f"{section} の列数が一致しません（{i}行）。")
             if any(values):
                 rows.append(dict(zip(columns, values)))
-        tables[section] = Table(start, i, columns, rows)
+        tables[section] = Table(start, i, columns, rows, heading_line)
     if CURRENT not in tables or seen - tables.keys():
         raise ValueError("課題一覧または意思決定履歴の見出しに対応する表がありません。")
     return tables
@@ -256,15 +286,15 @@ def normalise(raw: dict[str, str], columns) -> dict[str, str]:
     return row
 
 
-def records(tables: dict[str, Table]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    current = [normalise(r, COLUMNS) for r in tables[CURRENT].rows]
+def records(rows, events) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    current = [normalise(r, COLUMNS) for r in rows]
     by_id = {r[ID]: r for r in current}
     if len(by_id) != len(current):
         raise ValueError("課題一覧に重複する課題 ID があります。")
     history = []
     latest = {}
     operation_ids = set()
-    for raw in tables[HISTORY].rows if HISTORY in tables else ():
+    for raw in events:
         event = normalise(raw, EVENT_COLUMNS)
         key, action = event[ID], event["操作"]
         if key not in by_id or action not in {*EVENTS.values(), "引継ぎ"}:
@@ -294,27 +324,87 @@ def records(tables: dict[str, Table]) -> tuple[list[dict[str, str]], list[dict[s
     return current, history
 
 
+@dataclass
+class Document:
+    lines: list[str]
+    tables: dict[str, Table]
+    token: str
+    current: list[dict[str, str]]
+    history: list[dict[str, str]]
+
+    @classmethod
+    def read(cls, path, source, *, for_update=False):
+        lines = io.StringIO(source.decode("utf-8-sig"), newline="").readlines()
+        tables = find_tables(lines)
+        table = tables[CURRENT]
+        marker = MARKER.search(lines[table.heading]) if table.heading is not None else None
+        token = marker[1] if marker else ""
+        current, history = records(table.rows, tables[HISTORY].rows if HISTORY in tables else [])
+        if token or path.name == LEDGER.name:
+            database = path.with_name(issue_store.DATABASE)
+            saved = issue_store.load(database, token)
+            if saved is not None:
+                updates, events, pending = saved
+                stored_current, history = records(updates, events)
+                if (tuple(table.columns) != VISIBLE_COLUMNS or HISTORY in tables
+                        or [[r[c] for c in VISIBLE_COLUMNS] for r in current]
+                        != [[r[c] for c in VISIBLE_COLUMNS] for r in stored_current]):
+                    raise ValueError("課題一覧と記録済みの版が一致しません。編集内容を照合してください。")
+                current = stored_current
+                if pending and for_update:
+                    # A previous writer installed this Markdown and stopped before confirming it.
+                    issue_store.published(database, token)
+        return cls(lines, tables, token, current, history)
+
+
 def read_ledger(path: Path) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Return current rows and chronological snapshots; never create or migrate a file."""
+    """Return current rows and chronological snapshots without creating or migrating files."""
+    for attempt in range(3):
+        source = read_bytes_if_present(path)
+        try:
+            if source is None:
+                if path.name == LEDGER.name:
+                    issue_store.load(path.with_name(issue_store.DATABASE), "")
+                return [], []
+            document = Document.read(path, source)
+            return document.current, document.history
+        except ValueError:
+            # A concurrent writer can finish between reading Markdown and taking the SQLite snapshot.
+            if attempt == 2 or read_bytes_if_present(path) == source:
+                raise
+
+
+def matches_compacted_digest(path: Path, digest: str) -> bool:
+    """Recognize old whole-file gate evidence only for the exact bytes of an explicit conversion."""
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False
     try:
-        with path.open(encoding="utf-8-sig") as file:
-            return records(find_tables(file.readlines()))
-    except FileNotFoundError:
-        return [], []
+        source = path.read_bytes()
+        document = Document.read(path, source)
+        return bool(document.token and issue_store.matches_conversion(
+            path.with_name(issue_store.DATABASE), document.token, digest, hashlib.sha256(source).hexdigest()))
+    except (OSError, ValueError, sqlite3.Error):
+        return False
 
 
-def evidence_digest(root: Path, name: str) -> tuple[str, str]:
+def evidence_file(root: Path, name: str) -> Path:
     base = root.resolve()
     path = (base / name).resolve(strict=True)
     if not path.is_relative_to(base) or not path.is_file() or path in {
         (base / LEDGER).resolve(), (base / LEDGER).with_suffix(".lock").resolve(),
+        (base / LEDGER).with_name(issue_store.DATABASE).resolve(),
     }:
-        raise ValueError(f"案件内の反映資料ファイルを指定してください。{name}")
+        raise ValueError(f"案件内の証跡ファイルを指定してください。{name}")
+    return path
+
+
+def evidence_digest(root: Path, name: str) -> tuple[str, str]:
+    path = evidence_file(root, name)
     digest = hashlib.sha256()
     with path.open("rb") as file:
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(chunk)
-    return path.relative_to(base).as_posix(), digest.hexdigest()
+    return path.relative_to(root.resolve()).as_posix(), digest.hexdigest()
 
 
 def reflection_problems(root: Path, row: dict[str, str]) -> list[str]:
@@ -340,28 +430,56 @@ def reflection_problems(root: Path, row: dict[str, str]) -> list[str]:
     return problems
 
 
-def render_document(lines, tables, current, additions):
-    eol = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
-    edits = []
-    for section, columns, rows in ((CURRENT, COLUMNS, current), (HISTORY, EVENT_COLUMNS, additions)):
-        table = tables.get(section)
-        headers = list(dict.fromkeys((*columns, *(table.columns if table else ()))))
-        # Earlier event lines are left byte-for-byte intact when appending to the current format.
-        if section == HISTORY and table and table.rows and tuple(table.columns) == tuple(headers):
-            start = end = table.end
-            new = [] if lines[end - 1].endswith(("\r", "\n")) else [eol]
-        else:
-            start, end = (table.start, table.end) if table else (len(lines), len(lines))
-            new = [] if table else [eol, f"## {section}{eol}", eol]
-            new += ["| " + " | ".join(headers) + " |" + eol, "| " + " | ".join(["---"] * len(headers)) + " |" + eol]
-            if section == HISTORY and table:
-                # Older schemas need new columns, but keep the original cells in their snapshots.
-                new.extend(row_line(headers, row, eol) for row in table.rows)
-        new.extend(row_line(headers, display_row(row, markdown=True), eol) for row in rows)
-        edits.append((start, end, new))
-    for start, end, new in sorted(edits, key=lambda edit: edit[0], reverse=True):
-        lines[start:end] = new
-    return "".join(lines)
+def render_document(document, token):
+    lines = document.lines.copy()
+    table = document.tables[CURRENT]
+    eol = re.search(r"\r\n|\r|\n", lines[table.start])[0]
+    rows = ["| " + " | ".join(VISIBLE_COLUMNS) + " |" + eol,
+            "| " + " | ".join(["---"] * len(VISIBLE_COLUMNS)) + " |" + eol]
+    rows.extend(row_line(VISIBLE_COLUMNS, display_row(row, markdown=True), eol) for row in document.current)
+    edits = [(table.start, table.end, rows)]
+    # The old reader recognizes only the exact H2 name. It must reject a managed projection.
+    marker = f"<!-- rdc-issue-log:v1:{token} -->"
+    if table.heading is None:
+        rows[:0] = [f"## {CURRENT} {marker}{eol}", eol]
+    else:
+        header = lines[table.heading]
+        header = MARKER.sub(marker, header) if document.token else header.replace(CURRENT, f"{CURRENT} {marker}", 1)
+        edits.append((table.heading, table.heading + 1, [header]))
+    if history := document.tables.get(HISTORY):
+        edits.extend(((history.heading, history.heading + 1, []), (history.start, history.end, [])))
+    ended_with_newline = lines[-1].endswith(("\r", "\n"))
+    for start, end, replacement in sorted(edits, reverse=True):
+        lines[start:end] = replacement
+    text = "".join(lines)
+    return text if ended_with_newline else text.rstrip("\r\n")
+
+
+def save_document(path, before, source, document, updates, additions, *, compact=False):
+    # The first version imports every existing row, including non-standard columns and unkeyed events.
+    change = issue_store.Revision.from_changes(
+        document.token, updates if document.token else document.current,
+        additions if document.token else [*document.history, *additions],
+        hashlib.sha256(source).hexdigest() if compact else "",
+    )
+    encoding = "utf-8-sig" if source.startswith(b"\xef\xbb\xbf") else "utf-8"
+    content = render_document(document, change.token).encode(encoding)
+    database = path.with_name(issue_store.DATABASE)
+    issue_store.stage(database, change, hashlib.sha256(content).hexdigest())
+    replace_document(path, before, content)
+    issue_store.published(database, change.token)
+
+
+def compact_ledger(path):
+    if not path.is_file():
+        raise ValueError("変換する課題管理表がありません。")
+    with ledger_lock(path):
+        before = path.read_bytes()
+        document = Document.read(path, before, for_update=True)
+        if (not document.token and (tuple(document.tables[CURRENT].columns) != VISIBLE_COLUMNS
+                                    or HISTORY in document.tables)):
+            save_document(path, before, before, document, [], [], compact=True)
+        return {"current": len(document.current), "history": len(document.history)}
 
 
 def read_bytes_if_present(path):
@@ -408,7 +526,7 @@ def select_issue(current, history, key, fields, registering):
     if registering and not key:
         # A retry of an automatic registration must keep its ID even after a later decision.
         candidates = {r[ID] for r in [*current, *(e for e in history if e["操作"] == "登録")]
-                      if all(r[c] == fields.get(c) for c in ("作業 ID", "確認事項"))}
+                      if all(r[c] == fields.get(c, "") for c in ("作業 ID", "確認事項"))}
         if len(candidates) > 1:
             raise ValueError("同じ作業 ID・確認事項が複数あります。--id を指定してください。")
         key = next(iter(candidates), None) or f"Q-{max((int(r[ID][2:]) for r in current), default=0) + 1:03d}"
@@ -418,51 +536,111 @@ def select_issue(current, history, key, fields, registering):
     return key, old
 
 
-def transition(row, op, fields, day, reason, evidence, root):
+def source_text(value: str, name: str) -> str:
+    text = re.sub(r"<!--.*?(?:-->|$)", "", value, flags=re.S).strip().strip("。！？!?「」『』*_`").strip()
+    require_text(text, name)
+    if (not any(c.isalnum() for c in text)
+            or text in {"未回答", "未送信", "未照会", "推測", "推定", "仮定", "質問予定", "確認予定", "回答なし"}):
+        raise ValueError(f"{name} に確認済みの具体的な内容が必要です。")
+    return text
+
+
+def customer_contact(value: str) -> None:
+    contact = source_text(value, "実際の回答元・確認先")
+    if contact.casefold() in {"ai", "開発ai", "aiアシスタント", "codex", "chatgpt", "claude"}:
+        raise ValueError("顧客判断の確認先には実際のユーザーまたは業務の権限者を指定してください。")
+
+
+def reclassification_basis(root, fields, reason, quote, evidence):
+    source_text(reason, "判断区分を変更する根拠・参照先（--reason）")
+    source_text(quote, "委任または分類訂正の原文（--source-quote）")
+    if not evidence:
+        customer_contact(fields.get("確認先", ""))
+        return reason, f"{reason}（{fields['確認先']}の委任原文「{quote}」）"
+    if len(evidence) != 1:
+        raise ValueError("分類訂正の引用元を --evidence で一件指定してください。")
+    path = evidence_file(root, evidence[0])
+    raw = path.read_bytes()
+    if quote not in raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n"):
+        raise ValueError("分類訂正の引用原文が指定した一次資料にありません。")
+    relative = path.relative_to(root.resolve()).as_posix()
+    return f"{reason}（{relative}）", f"{reason}（{relative}、SHA-256 {hashlib.sha256(raw).hexdigest()}、原文「{quote}」）"
+
+
+def transition(row, op, fields, day, reason, evidence, root, answer_quote):
     old_status = row[STATE]
+    basis = ""
+    event_reason = reason
+    changing_kind = "判断区分" in fields and fields["判断区分"] != row["判断区分"]
+    if op in {"update", "reopen"}:
+        if op == "update" and changing_kind and old_status != "未照会":
+            raise ValueError("照会・決定後の判断区分は、根拠を付けて reopen で変更してください。")
+        if row["判断区分"] == "顧客判断" and fields.get("判断区分") in {"開発判断", "事実確認"}:
+            basis, event_reason = reclassification_basis(root, fields, reason, answer_quote, evidence)
+        elif answer_quote or evidence or "確認先" in fields:
+            raise ValueError("更新・再検討の確認先、引用、証跡は顧客判断を再分類するときに指定してください。")
+    if op not in {"register", "update", "reopen"} and changing_kind and (row["判断区分"] or op == "reflect"):
+        raise ValueError("判断区分を変更する場合は、根拠を付けて別途 update または reopen で記録してください。")
     if op == "reopen":
         row.update(dict.fromkeys(OUTCOME, ""))
     sharing = fields.get(SHARING, row[SHARING]) or PRIVATE
     changed_sharing = sharing != row[SHARING]
     row.update(fields)
+    if basis:
+        row["判断根拠・参照先"] = basis
     if changed_sharing:
         row.update({name: fields.get(name, "") if sharing != PRIVATE else "" for name in PUBLIC_TEXT})
     if EVENTS[op] in BEFORE and old_status not in BEFORE[EVENTS[op]]:
         raise ValueError(f"{old_status} の課題には {EVENTS[op]} を適用できません。確定済みの判断の変更には reopen を使います。")
+    gated = any(row[name] for name in ("作業 ID", "判定工程", "判定時点"))
     if op == "register":
-        for key in CLASSIFICATION:
+        for key in CLASSIFICATION if gated else ("発生フェーズ", "確認事項"):
             require_text(row[key], key)
-    elif op == "ask":
+    if op == "ask":
         require_text(row["確認先"], "確認先")
+        if row["判断区分"] == "顧客判断":
+            customer_contact(fields.get("確認先", ""))
+            source_text(reason, "実際に質問した発言・メール等の参照先（--reason）")
         row["確認日"] = day
     elif op == "defer":
         for key in ("確認先", "判断根拠・参照先"):
             require_text(fields.get(key, ""), key)
+        if row["判断区分"] == "顧客判断":
+            customer_contact(fields["確認先"])
+            source_text(fields["判断根拠・参照先"], "判断保留の返答を受領した参照先")
         row["回答・決定日"] = day
         row["回答・決定内容"] = f"判断保留（{reason}）"
     elif op == "decide":
-        for key in ("判断区分", "決定責任者"):
-            require_text(row[key], key)
+        require_text(row["判断区分"], "判断区分（顧客判断・開発判断・事実確認）")
+        if gated:
+            require_text(row["決定責任者"], "決定責任者")
         for key in DECISION:
             require_text(fields.get(key, ""), key)
         if row["判断区分"] == "顧客判断":
-            require_text(row["確認先"], "顧客の回答元（確認先）")
+            customer_contact(fields.get("確認先", ""))
+            source_text(answer_quote, "顧客の回答原文（--answer-quote）")
+            source_text(fields["判断根拠・参照先"], "回答を受領した発言・資料の参照先")
+            event_reason = (reason + "　" if reason else "") + f"回答原文「{answer_quote}」"
+        elif answer_quote:
+            raise ValueError("--answer-quote は顧客判断の回答原文に指定してください。")
         row["回答・決定日"] = day
     elif op == "reflect":
-        for key in ("決定責任者", *DECISION, *REFLECTION):
+        for key in (*DECISION, *REFLECTION):
             require_text(row[key], key)
+        if gated:
+            require_text(row["決定責任者"], "決定責任者")
         iso_day(row["回答・決定日"])
-        if not evidence:
+        if not evidence and gated:
             raise ValueError("反映を確認した資料を --evidence で指定してください。")
         files = dict(evidence_digest(root, name) for name in evidence)
-        row["確認版"] = json.dumps(files, ensure_ascii=False, sort_keys=True)
+        row["確認版"] = json.dumps(files, ensure_ascii=False, sort_keys=True) if files else ""
     elif op == "update":
         if "顧客向け決定内容" in fields and old_status not in {"対応待ち", "完了"}:
             raise ValueError("顧客向け決定内容は決定後に更新してください。")
         if "顧客向け反映先" in fields and old_status != "完了":
             raise ValueError("顧客向け反映先は反映確認後に更新してください。")
     row[STATE] = EVENT_STATE.get(EVENTS[op], old_status)
-    return normalise(row, COLUMNS)
+    return normalise(row, COLUMNS), event_reason
 
 
 def json_digest(value):
@@ -495,7 +673,8 @@ def legacy_replay(event, action, actor, specified_day, reason, fields, evidence_
     return True
 
 
-def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, operation_id="", expected_revision=None):
+def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, operation_id="", expected_revision=None,
+                answer_quote=""):
     require_text(actor, "記録者")
     specified_day = iso_day(specified_day) if specified_day is not None else None
     day = specified_day or jst_today().isoformat()
@@ -503,8 +682,8 @@ def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, o
         require_text(operation_id, "操作 ID")
     if op in {"reopen", "update", "defer"}:
         require_text(reason, "操作理由（--reason）")
-    if op != "reflect" and evidence:
-        raise ValueError("--evidence は reflect に指定します。")
+    if op not in {"reflect", "update", "reopen"} and evidence:
+        raise ValueError("--evidence は反映確認または顧客判断の分類訂正に指定します。")
     if not isinstance(fields, dict) or any(not isinstance(v, str) for v in fields.values()):
         raise ValueError("--fields には項目名と文字列値の JSON オブジェクトを指定してください。")
     unexpected = set(fields) - ALLOWED[op]
@@ -521,14 +700,15 @@ def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, o
     tail = [evidence_names]
     if expected_revision is not None:
         tail.append(expected_revision)
+    if answer_quote:
+        tail.append({"回答原文": answer_quote})
     signatures = [json_digest([op, actor, specified_day, reason, variant, *tail]) for variant in variants]
     path = root / LEDGER
     with ledger_lock(path):
         before = read_bytes_if_present(path)
         original = before if before is not None else TEMPLATE.read_bytes()
-        lines = io.StringIO(original.decode("utf-8-sig"), newline="").readlines()
-        tables = find_tables(lines)
-        current, history = records(tables)
+        document = Document.read(path, original, for_update=True)
+        current, history = document.current, document.history
         if operation_id:
             used = next((e for e in history if e["操作 ID"] == operation_id), None)
             if used:
@@ -539,7 +719,7 @@ def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, o
         prior = [e for e in history if e[ID] == key]
         if not operation_id and any(
             e["入力SHA-256"] in signatures or (
-                not e["入力SHA-256"] and expected_revision is None
+                not e["入力SHA-256"] and expected_revision is None and not answer_quote
                 and any(legacy_replay(e, EVENTS[op], actor, specified_day, reason, variant, evidence_names)
                         for variant in variants)
             ) for e in prior
@@ -555,8 +735,8 @@ def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, o
         if prior and day < prior[-1]["記録日"]:
             raise ValueError(f"{key} の最新履歴より前の日付では現在の状態を更新できません。")
         old_values = old if old else {**dict.fromkeys(COLUMNS, ""), ID: key, STATE: "未照会", SHARING: PRIVATE}
-        new = transition(old_values.copy(), op, fields, day, reason, evidence, root)
-        context = {"記録日": day, "記録者": actor, "操作理由": reason}
+        new, event_reason = transition(old_values.copy(), op, fields, day, reason, evidence, root, answer_quote)
+        context = {"記録日": day, "記録者": actor, "操作理由": event_reason}
         additions = []
         if old and not prior:
             additions.append({**old, **context, "操作": "引継ぎ", "操作理由": "既存行の更新前に確認した記載"})
@@ -565,15 +745,15 @@ def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, o
             current[current.index(old)] = new
         else:
             current.append(new)
-        content = render_document(lines, tables, current, additions)
-        encoding = "utf-8-sig" if original.startswith(b"\xef\xbb\xbf") else "utf-8"
-        replace_document(path, before, content.encode(encoding))
+        save_document(path, before, original, document, [new], additions)
         return new
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="全工程共通の課題と意思決定履歴を記録・参照する")
     commands = parser.add_subparsers(dest="op", required=True)
+    compact = commands.add_parser("compact", help="既存の台帳を13列に変換して履歴を工程記録DBに保存する")
+    compact.add_argument("--project", type=Path, default=Path.cwd())
     for op, title in {**EVENTS, "show": "現在と履歴を JSON で表示"}.items():
         cmd = commands.add_parser(op, help=title, aliases=["discover"] if op == "register" else [])
         cmd.add_argument("--project", type=Path, default=Path.cwd())
@@ -583,14 +763,21 @@ def main(argv=None):
         cmd.add_argument("--actor", required=True, help="操作を記録した人または担当名")
         cmd.add_argument("--date", help="操作の日付 YYYY/MM/DD または YYYY-MM-DD（省略時は日本時間の当日）")
         cmd.add_argument("--fields", type=Path, help="日本語の項目名と文字列値を指定した UTF-8 JSON")
-        cmd.add_argument("--reason", default="", help="操作の理由（回答保留・再検討・項目更新時は必須）")
+        cmd.add_argument("--reason", default="", help="顧客への照会は送信済みの質問の参照先、回答保留・再検討・項目更新は理由")
         cmd.add_argument("--operation-id", default="", help="今回の操作固有の ID。再送時には同じ ID を使う")
         cmd.add_argument("--if-revision", help="show --id の revision に一致する場合に更新する")
         if op == "reflect":
-            cmd.add_argument("--evidence", action="append", required=True, help="実際に照合した案件内のファイル（複数可）")
+            cmd.add_argument("--evidence", action="append", default=[], help="照合した案件内のファイル（工程判定用は必須、複数可）")
+        if op in {"update", "reopen"}:
+            cmd.add_argument("--source-quote", dest="answer_quote", default="", help="顧客の委任または分類訂正の根拠となる原文")
+            cmd.add_argument("--evidence", action="append", default=[], help="誤分類を訂正する場合に原文を照合する案件内のUTF-8資料")
+        if op == "decide":
+            cmd.add_argument("--answer-quote", default="", help="顧客判断に使う本人の回答原文（依頼文・会話・資料の該当箇所）")
     args = parser.parse_args(argv)
     try:
-        if args.op == "show":
+        if args.op == "compact":
+            result = compact_ledger(args.project / LEDGER)
+        elif args.op == "show":
             current, history = read_ledger(args.project / LEDGER)
             if args.id:
                 current = [r for r in current if r[ID] == args.id]
@@ -604,7 +791,8 @@ def main(argv=None):
             fields = json.loads(args.fields.read_text(encoding="utf-8-sig"), object_pairs_hook=fields_object) if args.fields else {}
             op = "register" if args.op == "discover" else args.op
             result = apply_event(args.project.resolve(), op, args.id, args.actor.strip(), args.date, args.reason.strip(),
-                                 fields, getattr(args, "evidence", []), args.operation_id.strip(), args.if_revision)
+                                 fields, getattr(args, "evidence", []), args.operation_id.strip(), args.if_revision,
+                                 getattr(args, "answer_quote", "").strip().replace("\r\n", "\n").replace("\r", "\n"))
             result = display_row(result)
         output = json.dumps(result, ensure_ascii=False)
         try:

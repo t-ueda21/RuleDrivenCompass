@@ -1,5 +1,6 @@
 """Exercise shared fixture checks through the installed Compass commands."""
 
+import hashlib
 import json
 import os
 import re
@@ -70,6 +71,38 @@ class SharedPreparationTests(unittest.TestCase):
 
     def defect(self, action, key, *args, **kwargs):
         return self.cli("defect_tracking.py", action, "--work-id", "W", "--id", key, *args, **kwargs)
+
+    def test_compacting_a_registered_input_preserves_the_plan_fixture_and_in_progress_attempt(self):
+        path = self.records / "issue-log.md"
+        path.write_text("## 課題一覧\n\n| 課題 ID | 状態 |\n| --- | --- |\n| Q-090 | 未照会 |\n", encoding="utf-8")
+        name = path.relative_to(self.root).as_posix()
+        old_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.definition["inputs"].append(name)
+        args = ("--document", self.doc.name, "--version", "v1", "--baseline", name,
+                "--shared-preparation", json.dumps(self.definition))
+        self.gate("test-plan", *args)
+        (self.root / "stock.csv").write_text("in stock\n")
+        self.prepare()
+        self.gate("test-begin", "--phase", trials.PHASE, "--case-id", "C1", "--version", "v1", "--operation", "数量確認")
+        self.cli("issue_log.py", "compact", "--project", self.root)
+        new_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertNotEqual(old_hash, new_hash)
+        self.gate("test-plan", *args)
+        self.assertIn("PREP-000001", self.prepare())
+        self.assertEqual((self.root / "launches").read_text(), "x")
+        result = self.gate("test-result", "--run-id", "RUN-000001", "--outcome", "合格",
+                           "--actual", "在庫数の一致を確認", "--evidence", "run.log")
+        self.assertIn("合格", result)
+        self.assertIn("合格", self.product("C2"))
+        with closing(sqlite3.connect(self.records / "phase-gates.sqlite3")) as conn:
+            versions = [json.loads(row[0])["baseline"][name]
+                        for row in conn.execute("SELECT data FROM test_attempts ORDER BY id")]
+            self.assertEqual(versions, [old_hash, new_hash])
+        with path.open("a", encoding="utf-8") as file:
+            file.write("\n手書きメモ\n")
+        self.gate("test-plan", *args, expected=1)
+        self.prepare(expected=1)
+        self.assertIn("固定したファイルが変更", self.product("C3", expected=1))
 
     def test_failed_fixture_links_only_explicit_confirmations_and_resolves_once(self):
         self.plan()

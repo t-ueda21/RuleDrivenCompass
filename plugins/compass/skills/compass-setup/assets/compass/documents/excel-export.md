@@ -34,7 +34,7 @@ uv run .compass/documents/scripts/export_excel.py --audience customer .compass/r
 
 `books/顧客確認事項一覧.xlsx` は、現在の共有範囲が「顧客共有」の課題から生成する。確認待ちには、顧客判断を照会済みの行の公開用質問と回答期限を載せる。決定履歴には、共有を許可した時点の公開用決定文・決定日と、反映確認後の公開用反映先を載せる。回答直後から顧客への質問は解消し、内部では反映まで対応待ちになる。開発側の判断でも「顧客共有」の決定文は掲載できる。共有を取り消すと、その時点以前の記録は顧客向け出力の対象から外れる。
 
-表紙、変更履歴、確認待ち、決定履歴を、公開用の項目だけから生成する。旧台帳の共有範囲は内部限定として扱う。決定責任者、内部メモ、技術的な判断根拠を含む正本は `.compass/records/issue-log.md`。既存の顧客用ブックは再出力で更新する。
+表紙、変更履歴、確認待ち、決定履歴を、公開用の項目だけから生成する。共有範囲の指定がない旧台帳の課題は内部限定として扱う。顧客向けの出力には案件の台帳と内部記録を使う。既存の顧客用ブックは再出力で更新する。
 
 ### 試験工程別の不具合管理表
 
@@ -46,7 +46,7 @@ uv run .compass/documents/scripts/export_excel.py --defects
 
 ### 内部用ブック
 
-課題管理表を記入した後は、次のコマンドで `books/課題管理表.xlsx` を出力する。「課題一覧」には状態列のフィルターがあり、課題 ID・発生フェーズ・状態を固定して確認できる。
+課題管理表を記入した後は、次のコマンドで `books/課題管理表.xlsx` を出力する。「タイトル」「変更履歴」「課題一覧」の3シートを作成する。「課題一覧」は課題1件につき1行、標準の13列。状態でフィルターでき、課題 ID・発生フェーズ・状態を固定して確認できる。旧形式の台帳や、別の場所にコピーした課題管理表からも同じ構成で出力できる。各課題の操作履歴は案件の `issue_log.py show --id <課題 ID>` で確認できる。[記録コマンドの例](../workflow/issue-tracking/references/recording.md)
 
 ```powershell
 uv run .compass/documents/scripts/export_excel.py .compass/records/issue-log.md
@@ -64,10 +64,32 @@ uv run .compass/documents/scripts/export_excel.py docs/basic-design.md docs/inte
 
 ## 図とDB設計付表
 
-設計書で「必要」とした図の欄、Markdownの画像記法（`![説明](相対パス)`）、`mermaid` コードブロックを対応するシートに描画する。通常の参考リンクは表示名とパスを保持する。図の欄で同じ図のPNGと編集用の同名Mermaid原本を明示した場合は、レビューしたPNGを使う。
+Mermaid 原本は、分岐・呼出順・多重度を読める画像として、本文や表が属するシートに配置する。章の説明は図の前後に残る。図の通常表示サイズに応じて行・列と印刷範囲を確保し、必要に応じてA3横・改ページを設定する。同じシートで原本とその見出しを複数回参照した図は1回表示する。
 
-Mermaidの描画にはローカルの `mmdc`（@mermaid-js/mermaid-cli）と利用可能なChromiumを使う。PATH外の実行ファイルまたはJavaScriptエントリは `RDC_MERMAID_CLI`、既存のChromiumは `PUPPETEER_EXECUTABLE_PATH` で指定できる。PNG・JPEGだけならNode.jsは不要。描画に失敗した場合はエラーを示し、既存のブックを保持する。
+| 原資料の形式 | 記入例・使用条件 |
+| --- | --- |
+| 章内の原本 | バッククォートまたはチルダのフェンスで言語を `mermaid` と指定する。言語名の後に空白・タブで属性を指定した形式と `{.mermaid}` にも対応する。 |
+| 別ファイルの原本 | 本文・表に `[取消期限の判定](figures/cancel.mmd)` を記入する。`.mermaid` も使用できる。表の単独の相対パス、画像記法、Markdownの参照形式リンクにも対応する。 |
+| 文書内の図を参照 | 設計図欄には `[取消の順序](#取消の順序)` または `[取消の順序](design.md#取消の順序)` を記入する。対象の見出しに1図を配置する。 |
+| レビュー済み画像 | `![取消期限の判定](figures/cancel.png)` を記入する。同じ欄・段落で `[編集元](figures/cancel.mmd)` も明示すると、同じフォルダ・同じ名前のPNG／JPEGを使用する。通常のPNGへの参考リンクはテキストのまま保持する。 |
 
-ローカルにMermaid CLIを準備する場合は[公式の導入方法](https://github.com/mermaid-js/mermaid-cli#installation)を使う。Windowsのnpm環境では `mmdc.cmd` とパッケージのJavaScriptエントリのいずれも指定できる。図のソースを外部の変換サービスへ送信する操作は不要。
+既存文書の言語指定がないコードブロック、文・表に直接記入したフロー図などの定義、`<pre class="mermaid">` も識別して描画する。誤った原本や参照切れを検出した場合は、元のMarkdownや図を修正して同じコマンドで再出力する。描画が完了するまで既存ブックを保持する。
+
+### ローカルで描画する
+
+Mermaid CLIとChromiumを利用する。PATHの `mmdc`、案件に導入した `@mermaid-js/mermaid-cli`、ユーザー専用の `~/.cache/rdc/mermaid` を探す。Chrome・Chromium・Edgeの標準配置を確認し、見つからない場合はPuppeteerのブラウザーを使う。画像だけを参照する案件はNode.jsを必要としない。
+
+初回は案件ルートで `npm install --save-dev @mermaid-js/mermaid-cli` を実行する。複数案件で共用する場合のPowerShellの例は次のとおり。変換時はローカルで処理する。[Mermaid CLI公式の導入手順](https://github.com/mermaid-js/mermaid-cli#installation)
+
+```powershell
+npm install --prefix "$env:USERPROFILE/.cache/rdc/mermaid" @mermaid-js/mermaid-cli
+uv run .compass/documents/scripts/export_excel.py docs/basic-design.md
+```
+
+環境に合わせてCLIを指定する変数は `RDC_MERMAID_CLI`、ブラウザーを指定する変数は `PUPPETEER_EXECUTABLE_PATH`。CLIの実行ファイル、Windowsのnpmシム、JavaScriptエントリを指定できる。原本に対応する確認済み画像を用意した場合は、上の表の形式で両方を明示すると再描画を省略できる。
 
 必要なDB付表を詳細設計書の「DB設計の適用」にリンクし、詳細設計書を変換する。「DBモデル」「テーブル定義」「制約・索引」「更新・移行」が同じブックに入る。本体とその付表を同時に指定しても1冊。付表だけを指定した場合は、取り込む詳細設計書の指定を求める。図の作成・レビューは[設計図の確認方法](design-diagrams.md)を参照する。
+
+### 元資料と出力版の確認
+
+内部用のRDC生成ブックには、変換したMarkdown、収録したDB付表、参照した原本と画像のSHA-256を記録する。ファイルの識別情報もハッシュで保存する。工程ゲートでは、記録した入力版と出力時のExcelの両方を照合する。手作業でExcelを編集した場合は元資料に反映し、再出力してから判定する。顧客確認事項一覧は公開用の列だけから生成し、この内部用の出力版情報を付与しない。

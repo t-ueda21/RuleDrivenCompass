@@ -88,16 +88,22 @@ class PluginSetupTests(unittest.TestCase):
                 compass / "principles/README.md",
                 compass / "workflow/README.md",
                 compass / "workflow/clarify-purpose/SKILL.md",
+                compass / "workflow/change-control/SKILL.md",
                 compass / "documents/article-standards.md",
             ],
             compass / "principles/README.md": [compass / "principles/do-not-lie.md"],
-            compass / "workflow/README.md": [compass / "workflow/clarify-purpose/SKILL.md"],
-            compass / "workflow/preflight/SKILL.md": [compass / "workflow/clarify-purpose/SKILL.md"],
+            compass / "workflow/README.md": [compass / "workflow/clarify-purpose/SKILL.md",
+                                              compass / "workflow/change-control/SKILL.md"],
+            compass / "workflow/preflight/SKILL.md": [compass / "workflow/clarify-purpose/SKILL.md",
+                                                       compass / "workflow/change-control/SKILL.md"],
             compass / "workflow/clarify-purpose/SKILL.md": [compass / "workflow/issue-tracking/SKILL.md"],
             compass / "documents/README.md": [compass / "documents/article-standards.md"],
         }
         requirements = compass / "workflow/phase/requirements-definition"
         prototype = requirements / "screen-prototype/SKILL.md"
+        changes = compass / "workflow/change-control/SKILL.md"
+        routes[changes] = [changes.parent / "references/change-impact-template.md", compass / "documents/phase-gates.md"]
+        routes[compass / "workflow/phase/release/SKILL.md"] = [changes]
         routes[requirements / "SKILL.md"] = [prototype]
         routes[prototype] = [
             compass / "workflow/issue-tracking/SKILL.md",

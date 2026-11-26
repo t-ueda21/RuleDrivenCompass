@@ -18,3 +18,5 @@ description: Use when the user asks to install, initialize, or update Rule Drive
 2. 導入先の `.compass/README.md` と `AGENTS.md` のRDC参照を確認し、配置先と結果を報告する。通常作業では、導入先の `.compass/README.md` が指定するワークフローに従う。
 
 Codexの終了時検査を使う場合は、プラグインの `Stop` フックをCodexのフック設定で確認し、利用者が信頼した定義を有効にする。更新で定義が変わったときは再確認する。表示前に検査済みの回答を受け取る場合は、導入先の `.compass/workflow/scripts/run_codex.py` を使う。セットアップは案件台帳を作成・置換しない。既存台帳は初回の更新時に引き継ぐ。
+
+既存の24列の課題管理表を13列に変換する場合は、プラグインと導入先の共通ファイルを対応版にそろえ、案件ルートで `uv run .compass/documents/scripts/issue_log.py compact` を実行する。[課題管理表の移行と履歴](assets/compass/workflow/issue-tracking/references/recording.md)

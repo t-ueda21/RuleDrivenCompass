@@ -11,7 +11,11 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import readiness
-from issue_log import CHOICES, LEDGER, PHASES, cells, iso_day, read_ledger, reflection_problems, require_text
+from issue_log import (
+    CHOICES, LEDGER, PHASES, cells, customer_contact, customer_question, iso_day, matches_compacted_digest, read_ledger,
+    reflection_problems, require_text,
+)
+from issue_store import has_revisions
 
 
 TEST_PHASES = {"unit-testing", "integration-testing", "system-testing"}
@@ -63,6 +67,8 @@ class Gate:
     defect_checks: dict[str, dict] = field(default_factory=dict)
     design_inputs: dict[str, str] | None = None
     exclusion_decisions: dict[str, str] = field(default_factory=dict)
+    change_plan: dict | None = None
+    change_review: dict | None = None
 
 
 def digest(path: Path) -> str:
@@ -130,17 +136,33 @@ def changed_files(root: Path, *snapshots: dict[str, str]) -> list[str]:
 
     problems = []
     for name, versions in saved_versions.items():
-        if name == LEDGER.as_posix():
+        is_ledger = name == LEDGER.as_posix()
+        if is_ledger:
             # The individual versions of these rows are stored in the same Gate.
             versions.discard(ROW_EVIDENCE)
             if not versions:
                 continue
+        path = root / name
         try:
-            if {digest(root / name)} != versions:
+            mismatches = versions - {digest(path)}
+            if mismatches and not (is_ledger and all(matches_compacted_digest(path, saved) for saved in mismatches)):
                 problems.append(f"確認した版から変更された。{name}")
         except OSError:
             problems.append(f"確認した資料を読み取れない。{name}")
     return problems
+
+
+def same_file_versions(root: Path, first: dict, second: dict) -> bool:
+    """Compare recorded snapshots, accepting the exact Markdown conversion for the ledger alone."""
+    if first == second:
+        return True
+    ledger = LEDGER.as_posix()
+    if first.keys() != second.keys() or any(first[key] != second[key] for key in first if key != ledger):
+        return False
+    versions = (first.get(ledger), second.get(ledger))
+    if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in versions):
+        return False
+    return not changed_files(root, {ledger: first[ledger]}, {ledger: second[ledger]})
 
 
 def changed_decisions(saved: dict[str, str], current: dict[str, str], command: str) -> list[str]:
@@ -192,7 +214,10 @@ def completion_problems(root: Path, row: dict[str, str]) -> list[str]:
         visible.feed(re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", row.get(name, "")))
         text = "".join(visible.parts).strip("`*_ ")
         try:
-            require_text(text, name)
+            if name == "確認先":
+                customer_contact(text)
+            else:
+                require_text(text, name)
         except ValueError:
             missing.append(name)
             continue
@@ -281,7 +306,9 @@ class IssueDecisions:
             if timing not in {"着手前", "完了前"}:
                 problems.append(f"課題 {key} の判定時点を確認する")
             state = row.get("状態", "")
-            if state in {"未照会", "確認待ち"}:
+            if state == "未照会" and row.get("判断区分") == "顧客判断":
+                problems.append(f"課題 {key} 顧客判断 未照会。この会話で質問する。{customer_question(row)}")
+            elif state in {"未照会", "確認待ち"}:
                 problems.append(f"課題 {key} {row.get('判断区分', '')} {state}。"
                                 f"決定責任者 {row.get('決定責任者') or '未記入'} の判断結果を確認する")
             elif state == "対応待ち":
@@ -338,10 +365,17 @@ class IssueDecisions:
 
 
 def load_gates(conn: sqlite3.Connection, work_id: str) -> dict[str, Gate]:
+    try:
+        rows = conn.execute("SELECT phase, value FROM phase_gates WHERE work_id = ?", (work_id,))
+    except sqlite3.OperationalError:
+        # A project's first issue can create the shared database before the first phase starts.
+        objects = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','view') "
+                               "AND name NOT GLOB 'sqlite_*'").fetchone()[0]
+        if objects == 1 and has_revisions(conn):
+            return {}
+        raise
     gates = {}
-    for phase, value in conn.execute(
-        "SELECT phase, value FROM phase_gates WHERE work_id = ?", (work_id,)
-    ):
+    for phase, value in rows:
         data = json.loads(value)
         if "legacy_tests" not in data and phase in TEST_PHASES:
             data["legacy_tests"] = bool(data.get("documents")) or data.get("status") == "通過"
@@ -374,8 +408,10 @@ def changed_defect_decisions(root: Path, checks: dict) -> list[str]:
     return problems
 
 
-def review_problems(root: Path, phase: str, gate: Gate, decisions: IssueDecisions) -> list[str]:
+def review_problems(root: Path, phase: str, gate: Gate, decisions: IssueDecisions, gates: dict[str, Gate]) -> list[str]:
+    import change_control
     problems = decisions.recorded_problems(phase, gate)
+    problems.extend(change_control.snapshot_problems(root, decisions.work_id, phase, gate, change_control.registered(gates)))
     problems.extend(readiness.snapshot_problems(root, decisions.work_id, phase, gate))
     problems.extend(changed_defect_decisions(root, gate.defect_checks))
     problems.extend(changed_files(root, gate.inputs, gate.design_inputs or {}, gate.documents, gate.evidence))
@@ -408,7 +444,7 @@ def inspect_work(root: Path, work_id: str, current: list[dict], history: list[di
             gate = gates.get(phase)
             if gate is None:
                 return (phase, "未着手"), linked
-            if gate.restart_required or review_problems(root, phase, gate, decisions):
+            if gate.restart_required or review_problems(root, phase, gate, decisions, gates):
                 return (phase, "保留"), linked
             if gate.status != "通過":
                 return (phase, gate.status), linked

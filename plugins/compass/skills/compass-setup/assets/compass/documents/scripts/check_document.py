@@ -42,6 +42,8 @@ LEGACY_RUN_COLUMNS = (*RUN_IDENTITY, "試行時の入力・手順・期待結果
 REQUIREMENT_SECTION = "要件との対応（必須）"
 REQUEST_SOURCES = "要求の情報源（必須）"
 ADOPTED_REQUIREMENTS = "要件一覧（必須）"
+LEGACY_USE_CASE_HEADERS = ("ユースケース・要件 ID", "アクター・開始条件", "前提・基本フロー",
+                           "代替・例外フロー", "事後条件", "ユースケース図・参照先")
 SOURCE_TARGETS = "関連する要件 ID・項目名"
 PENDING_REQUEST = {"保留", "未確定", "確認待ち"}
 ISSUE_REFERENCE = re.compile(r"(?<![A-Za-z0-9_.-])Q-[0-9]{3,}(?![A-Za-z0-9_.-])")
@@ -315,7 +317,8 @@ def check_table(
     if not rows:
         return ["テンプレートの列見出しを使う"]
     if rows[0] != headers:
-        if not rows[0] or tuple(rows[0]) != legacy_test_headers(headers):
+        legacy = LEGACY_USE_CASE_HEADERS if headers[0] == "利用場面・要件 ID" else legacy_test_headers(headers)
+        if not rows[0] or tuple(rows[0]) != legacy:
             return ["テンプレートの列見出しを使う"]
         headers = rows[0]
 

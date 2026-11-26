@@ -113,6 +113,36 @@ class PostflightTests(unittest.TestCase):
         self.assertNotIn("decision", self.hook(f"作業 ID　old\n{NEXT}　{NONE}"))
         self.assertNotIn("decision", self.hook(f"独立した相談への回答だよ。\n{NEXT}　{NONE}"))
 
+    def test_unasked_customer_receives_the_question_in_the_same_reply(self):
+        path = ledger(self.project)
+        old = "担当者が Q-073「承認期限」の判断を人事責任者に依頼する。"
+        answer = "人事責任者が Q-073 の承認期限を回答する。"
+        for body, action in (("この後、承認期限を確認する。", old), ("承認期限は未確定。", answer),
+                             ("Q-073　発送先はどこですか？", answer),
+                             ("Q-073「承認期限は何日ですか？」と後で人事責任者に質問する。", answer)):
+            with self.subTest(body=body):
+                result = self.hook(f"作業 ID　staff\n{body}\n{NEXT}　{action}")
+                self.assertEqual(result.get("decision"), "block", result)
+                self.assertIn("承認期限", result["reason"])
+        question = "Q-073　承認期限は申請日から何営業日にしますか？"
+        self.assertEqual(self.hook(f"作業 ID　staff\n{question}\n{NEXT}　{answer}"), {})
+        self.assertEqual(self.hook(f"作業 ID　staff\n{question}　決定後、期限の試験条件に反映するよ。\n{NEXT}　{answer}"), {})
+        with path.open("a", encoding="utf-8") as source:
+            source.write("| Q-075 | staff | 未照会 | 支払通貨 | 顧客判断 | 人事責任者 | | |\n")
+        other_action = "人事責任者が Q-075 の支払通貨を回答する。"
+        self.assertEqual(self.hook(f"作業 ID　staff\n{question}\n{NEXT}　{other_action}").get("decision"), "block")
+
+    def test_terminal_report_exposes_unasked_question_and_keeps_a_valid_user_question(self):
+        ledger(self.project)
+        action = "人事責任者が Q-073 の承認期限を回答する。"
+        code, text, _ = self.invoke(finished(), work="staff")
+        self.assertNotEqual(code, 0)
+        self.assertRegex(text.split(NEXT)[0], r"Q-073[^\n]*承認期限[^\n]*[？?]")
+        question = "Q-073　承認期限は申請日から何営業日にしますか？"
+        code, text, _ = self.invoke(finished(status="確認待ち", result=question, next_action=action), work="staff")
+        self.assertEqual(code, 0, text)
+        self.assertIn(question, text)
+
     def test_scope_in_current_user_request_cannot_be_replaced_by_assistant(self):
         ledger(self.project)
         transcript = self.temp / "turn.jsonl"
@@ -256,6 +286,32 @@ raise SystemExit(int(os.environ["FAKE_EXIT"]))
         self.assertNotEqual(code, 0)
         self.assertIn("台帳", text)
         self.assertNotIn(NONE, text)
+
+    def test_compact_issue_only_project_preserves_scope_in_the_hook_and_runner(self):
+        path = ledger(self.project)
+        subprocess.run([sys.executable, str(FRAMEWORK / "documents/scripts/issue_log.py"), "compact",
+                        "--project", str(self.project)], cwd=self.project, check=True, capture_output=True)
+        database = path.with_name("phase-gates.sqlite3")
+        self.assertTrue(database.is_file())
+        for work in ("stock", "old", "unregistered"):
+            with self.subTest(work=work):
+                decision = self.hook(f"作業 ID　{work}\n{NEXT}　{NONE}")
+                code, text, _ = self.invoke(finished(), work=work)
+                if work == "stock":
+                    self.assertEqual(decision.get("decision"), "block")
+                    self.assertNotEqual(code, 0)
+                    for output in (decision["reason"], text):
+                        self.assertIn("Q-072", output)
+                        self.assertIn("受注仕様書", output)
+                        self.assertNotIn("Q-073", output)
+                else:
+                    self.assertEqual(decision, {})
+                    self.assertEqual(code, 0, text)
+        database.write_bytes(b"unreadable shared database")
+        self.assertEqual(self.hook(f"作業 ID　stock\n{NEXT}　{NONE}").get("decision"), "block")
+        code, text, _ = self.invoke(finished(), work="stock")
+        self.assertNotEqual(code, 0)
+        self.assertIn("台帳", text)
 
     def test_cli_keeps_concrete_questions_advice_holds_and_failures(self):
         for status, action in [("確認待ち", "発注者が対象の倉庫名を回答する。"),
