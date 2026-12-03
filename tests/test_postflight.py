@@ -430,14 +430,14 @@ raise SystemExit(int(os.environ["FAKE_EXIT"]))
     def test_closed_issue_with_changed_versioned_evidence_needs_development_check_without_a_gate(self):
         path = ledger(self.project)
         proof = self.project / "orders.md"
-        proof.write_bytes(b"confirmed")
-        saved_version = json.dumps({"orders.md": hashlib.sha256(b"confirmed").hexdigest()})
+        proof.write_text("# 受注仕様書\n\n発送日は翌営業日。\n", encoding="utf-8")
+        saved_version = json.dumps({"orders.md": hashlib.sha256(proof.read_bytes()).hexdigest()})
         path.write_text(f"""## 課題一覧
 
-| 課題 ID | 作業 ID | 状態 | 判断区分 | 確認事項 | 反映先 | 確認版 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Q-090 | order | 完了 | 顧客判断 | 発送日 | 受注仕様書 | {saved_version} |
-| Q-091 | legacy | 完了 | 開発判断 | 受付時刻 | 集計表 | |
+| 課題 ID | 作業 ID | 状態 | 判断区分 | 確認事項 | 回答・決定内容 | 反映先 | 確認版 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Q-090 | order | 完了 | 顧客判断 | 発送日 | 発送日は翌営業日 | orders.md#受注仕様書 | {saved_version} |
+| Q-091 | legacy | 完了 | 開発判断 | 受付時刻 | 9時 | 集計表 | |
 """, encoding="utf-8")
         self.assertEqual(self.invoke(finished(), work="order")[0], 0)
         proof.write_bytes(b"changed")

@@ -191,8 +191,11 @@ class RequirementReviewTests(InstalledBookingProject):
     def test_closed_decision_requires_updating_the_pending_original_item(self):
         self.register_notification("Q-085")
         self.decide_notification("Q-085")
-        self.event("Q-085", "reflect", {"反映先": "依頼の対象範囲", "反映確認・証跡": "取消条件への反映を確認"},
-                   "--evidence", self.root / "docs/requirements.md")
+        source = self.root / "docs/requirements.md"
+        source.write_text(source.read_text(encoding="utf-8").replace("受付画面の制作とAPI実装は別の依頼",
+                          "取消通知は今回の対象外。受付画面の制作とAPI実装は別の依頼"), encoding="utf-8")
+        self.event("Q-085", "reflect", {"反映先": "docs/requirements.md#対象外（該当時）", "反映確認・証跡": "対象外の欄で取消通知を確認"},
+                   "--evidence", source)
         path = self.document(sources=(SOURCE, PENDING), handoffs=(HANDOFF,))
         result = self.finish(path, expected=1)
         self.assertIn("Q-085", result)

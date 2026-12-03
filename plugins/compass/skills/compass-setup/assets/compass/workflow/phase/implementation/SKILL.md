@@ -32,4 +32,6 @@ description: Use when the RDC work scope includes implementation (実装) of cod
 
 ## 完了条件
 
+実装時に確定する設定値・単位・既定動作は、設計と実際のコード・設定原本を照合する。[工程の決定事項と反映確認](../../../documents/phase-decisions.md)
+
 依頼範囲の変更が成果物に反映され、対応する仕様と差分を確認できる。検証結果や未確認事項は実施した範囲に沿って報告する。

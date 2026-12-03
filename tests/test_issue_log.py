@@ -25,10 +25,11 @@ BASE = {
 }
 DELIVERY = ["--reason", "予約担当チャットの同時予約についての質問"]
 REPLY = ["--answer-quote", "同時予約は受付順でお願いします。"]
-ANSWER = {"確認先": "業務責任者", "回答・決定内容": "受付順。議事録の社内注記あり", "判断根拠・参照先": "11/22 議事録 #4",
+ANSWER = {"確認先": "業務責任者", "回答・決定内容": "受付順", "判断根拠・参照先": "11/22 議事録 #4（社内注記あり）",
           "顧客向け決定内容": "同時予約は受付順で確定します。"}
-PROOF = {"反映先": "要件 B-1", "反映確認・証跡": "B-1 と確認試験の一致を確認",
+PROOF = {"反映先": "spec.md#B-1", "反映確認・証跡": "B-1 と確認試験の一致を確認",
          "顧客向け反映先": "予約仕様 B-1"}
+SPEC = "## B-1\n受付順。\n".encode()
 VISIBLE = ("課題 ID", "発生フェーズ", "状態", "確認事項", "確認先", "確認日", "回答・決定日",
            "回答・決定内容", "判断根拠・参照先", "反映先", "反映確認・証跡", "影響する項目・範囲（補足）",
            "次の確認・対応予定（補足）")
@@ -121,6 +122,39 @@ class IssueLogTests(unittest.TestCase):
         self.assertNotIn(quote, self.path.read_text(encoding="utf-8"))
         self.assertEqual(fields["判断根拠・参照先"], row["判断根拠・参照先"])
         self.assertEqual(row["回答・決定内容"], fields["回答・決定内容"])
+
+    def test_customer_assignments_are_checked_before_a_conflicting_artifact_can_complete(self):
+        self.register(確認事項="通知先と自動通知の条件")
+        document = self.project / "notify.md"
+        document.write_text("## 通知条件\n通知先=全社。自動通知=true。", encoding="utf-8")
+        fields = {"確認先": "業務責任者", "判断根拠・参照先": "担当者の返信", "回答・決定内容": "通知先=全社。自動通知=true。",
+                  "反映先": "notify.md#通知条件"}
+        for reply in ("通知先=経理部、自動通知=true", "通知先は全社です。自動通知は無効です。",
+                      "通知先=全社", "通知先=全社、自動通知は後日回答します。",
+                      "通知先=全社、自動通知=true、自動通知=false"):
+            with self.subTest(reply=reply):
+                self.command("decide", fields=fields, extra=["--answer-quote", reply], ok=False)
+        self.command("reflect", fields={"反映確認・証跡": "通知仕様を確認"}, extra=["--evidence", "notify.md"], ok=False)
+        self.assertEqual([event["操作"] for event in self.read()[1]], ["登録"])
+        document.write_text("## 通知条件\n通知先=経理部。自動通知=true。", encoding="utf-8")
+        self.command("decide", fields={**fields, "回答・決定内容": "通知先=経理部。自動通知=true。"},
+                     extra=["--answer-quote", "通知先は経理部でお願いします。自動通知は有効にしてください。"])
+        self.command("reflect", fields={"反映確認・証跡": "通知仕様を確認"}, extra=["--evidence", "notify.md"])
+        self.assertEqual(self.read()[0][0]["状態"], "完了")
+
+    def test_single_setting_accepts_a_direct_reply_and_rejects_another_explicit_option(self):
+        self.register(確認事項="通知先")
+        fields = {"確認先": "業務責任者", "判断根拠・参照先": "業務責任者の返信"}
+        for decision, original in (("通知先=全社", "通知先=経理部"),
+                                   ("通知先は全社", "通知先は経理部です。"),
+                                   ("全社に通知する", "通知先=経理部"),
+                                   ("通知先=経理部", "経理部には送らないでください。"),
+                                   ("再試行は最大3回、間隔1秒", "最大30回、間隔1秒")):
+            with self.subTest(decision=decision, original=original):
+                self.command("decide", fields={**fields, "回答・決定内容": decision},
+                             extra=["--answer-quote", original], ok=False)
+        self.command("decide", fields={**fields, "回答・決定内容": "通知先=経理部"},
+                     extra=["--answer-quote", "経理部でお願いします。"])
 
     def test_addressing_a_question_does_not_authorize_a_customer_decision(self):
         self.register()
@@ -318,7 +352,7 @@ class IssueLogTests(unittest.TestCase):
         self.assertEqual([r["状態"] for r in history], ["未照会", "確認待ち", "対応待ち"])
         self.assertEqual(history[1]["顧客向け決定内容"], "")
         self.assertEqual(current[0]["確認版"], "")
-        (self.project / "spec.md").write_bytes(b"B-1 first")
+        (self.project / "spec.md").write_bytes(SPEC)
         (self.project / "test.txt").write_bytes(b"B-1 passed")
         self.command("reflect", fields=PROOF, extra=["--evidence", "spec.md", "--evidence", "test.txt"])
         current, history = self.read()
@@ -326,7 +360,7 @@ class IssueLogTests(unittest.TestCase):
         self.assertEqual(current[0]["状態"], "完了")
         self.assertEqual(history[-1]["顧客向け反映先"], "予約仕様 B-1")
         self.assertEqual(json.loads(current[0]["確認版"]),
-                         {"spec.md": hashlib.sha256(b"B-1 first").hexdigest(),
+                         {"spec.md": hashlib.sha256(SPEC).hexdigest(),
                           "test.txt": hashlib.sha256(b"B-1 passed").hexdigest()})
         shown = json.loads(self.command("show").stdout)
         dates = {"2026-11-22": "2026/11/22", "2026-11-27": "2026/11/27"}
@@ -597,7 +631,7 @@ class IssueLogTests(unittest.TestCase):
     def test_evidence_problems_report_changed_missing_and_unsafe_paths(self):
         self.register()
         self.decide()
-        (self.project / "spec.md").write_bytes(b"witness")
+        (self.project / "spec.md").write_bytes(SPEC)
         self.command("reflect", fields=PROOF, extra=["--evidence", "spec.md"])
         code = ("from pathlib import Path\nimport json,sys\nfrom issue_log import reflection_problems\n"
                 "root=Path(sys.argv[1]); row=json.load(sys.stdin)\n"
@@ -621,7 +655,7 @@ class IssueLogTests(unittest.TestCase):
     def test_resharing_after_revocation_requires_new_public_text(self):
         self.register()
         self.decide()
-        (self.project / "spec.md").write_bytes(b"B-1")
+        (self.project / "spec.md").write_bytes(SPEC)
         self.command("reflect", fields=PROOF, extra=["--evidence", "spec.md"])
         self.command("update", fields={"共有範囲": "内部限定"}, extra=["--reason", "共有の取消"])
         public = ("顧客向け確認事項", "顧客向け決定内容", "顧客向け回答期限", "顧客向け反映先")
@@ -691,7 +725,7 @@ class IssueLogTests(unittest.TestCase):
     def test_past_conflicting_history_cannot_be_hidden_by_a_matching_last_snapshot(self):
         self.register()
         self.decide()
-        (self.project / "spec.md").write_bytes(b"B-1")
+        (self.project / "spec.md").write_bytes(SPEC)
         self.command("reflect", fields=PROOF, extra=["--evidence", "spec.md"])
         current, history = self.read()
         legacy = legacy_document(current, history)
@@ -791,16 +825,16 @@ class IssueLogTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         self.command("decide", fields=ANSWER, extra=REPLY)
         proof = self.project / "spec.md"
-        proof.write_bytes(b"v1")
+        proof.write_bytes(SPEC)
         self.command("reflect", fields=PROOF, extra=["--evidence", proof.name])
         original = self.read()[0][0]["確認版"]
         share = {"共有範囲": "顧客共有", "顧客向け決定内容": "旧公開文"}
         self.command("update", fields=share, extra=["--reason", "レビュー済み"])
         self.command("update", fields={"共有範囲": "内部限定"}, extra=["--reason", "公開解除"])
-        proof.write_bytes(b"v2")
+        proof.write_bytes(SPEC + b"\n## Schedule\n09:00\n")
         before = self.path.read_bytes()
         self.command("update", fields=share, extra=["--reason", "レビュー済み"])
-        self.command("reflect", fields=PROOF, extra=["--evidence", proof.name])
+        self.command("reflect", fields=PROOF, extra=["--evidence", proof.name], ok=False)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.read()[0][0]["確認版"], original)
         self.command("reflect", fields={"反映確認・証跡": "v2確認"}, extra=["--evidence", proof.name, "--operation-id", "new-proof"])
@@ -863,7 +897,7 @@ class IssueLogTests(unittest.TestCase):
         reviewed = shown["revision"]
         self.command("reopen", extra=["--reason", "業務追加"])
         self.command("decide", fields={**fields, "回答・決定内容": "対象日ごとの一意制約"})
-        (self.project / "spec.md").write_bytes(b"revised")
+        (self.project / "spec.md").write_text("## B-1\n対象日ごとの一意制約。\n", encoding="utf-8")
         before = self.path.read_bytes()
         self.command("reflect", fields=PROOF, extra=["--evidence", "spec.md", "--if-revision", reviewed], ok=False)
         self.assertEqual(self.path.read_bytes(), before)

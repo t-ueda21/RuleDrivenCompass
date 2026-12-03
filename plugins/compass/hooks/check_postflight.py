@@ -63,22 +63,23 @@ def check(event: dict) -> dict:
         message = ""
     pending = []
     phase = None
+    unresolved = []
     try:
         work = os.environ.get("RDC_POSTFLIGHT_WORK_ID")
         if work:
             names = os.environ.get("RDC_POSTFLIGHT_ISSUE_IDS")
             if names is None:
                 names = user_request(event) or message
-            pending, phase = scoped_state(project, {work}, set(ISSUE_ID.findall(names)))
+            pending, phase = scoped_state(project, {work}, set(ISSUE_ID.findall(names)), unresolved=unresolved)
         else:
             # An independent consultation needs only the closing field, regardless of other work on disk.
             for source in (user_request(event), message):
                 works = set(WORK_LABEL.findall(source))
                 issues = set(ISSUE_ID.findall(source))
                 if works or issues:
-                    pending, phase = scoped_state(project, works, issues)
+                    pending, phase = scoped_state(project, works, issues, unresolved=unresolved)
                     break
-        validate_message(message, pending, phase)
+        validate_message(message, pending, phase, unresolved=unresolved)
         return {}
     except (OSError, ValueError) as error:
         detail = str(error) if isinstance(error, ValueError) else "案件の台帳を読み取れなかった。"
@@ -88,7 +89,7 @@ def check(event: dict) -> dict:
             detail += " 利用者に示す質問例　" + customer_question(row)
         detail += " 台帳上の次の操作は " + json.dumps(recommend(row), ensure_ascii=False) + "。"
     elif phase:
-        detail += " 次の工程操作は " + phase_action(phase)
+        detail += " 次の工程操作は " + phase_action(phase, unresolved)
     if event.get("stop_hook_active"):
         return {"systemMessage": "RDC の最終報告を確認できなかった。" + detail}
     return {"decision": "block", "reason": (

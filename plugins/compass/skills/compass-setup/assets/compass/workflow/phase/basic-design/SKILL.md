@@ -33,4 +33,6 @@ description: Use when the RDC work scope includes basic design (基本設計), s
 
 ## 完了条件
 
+要件から継承した業務境界・連携先・異常時の責任分担を、対象の画面仕様やインタフェース契約で照合する。[工程の決定事項と反映確認](../../../documents/phase-decisions.md)
+
 対象の要件に対して構成・責務・接続が決まり、設計の確認結果を根拠と照合できる。対象の契約が確定し、結合試験で各境界の期待結果を決められる。

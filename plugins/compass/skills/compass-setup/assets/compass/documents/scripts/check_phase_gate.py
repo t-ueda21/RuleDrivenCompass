@@ -25,7 +25,7 @@ from check_document import (
 import design_files
 from gate_snapshot import (
     DATABASE, ROW_EVIDENCE, Gate, IssueDecisions, changed_decisions, changed_files, load_gates,
-    review_problems, same_file_versions,
+    required_decisions, review_problems, same_file_versions,
 )
 from issue_log import ISSUE_ID, LEDGER
 from rdc_dates import display_datetime
@@ -116,10 +116,11 @@ def previous_issues(
         problems = review_problems(root, previous, gate, decisions, gates)
         if gate.status != "通過":
             issues.append(f"{previous} のゲートが通過していない")
+            problems.extend(gate.issues)
         else:
             _, target_problems = stored_target_checks(root, gates, previous)
             problems.extend(target_problems)
-        issues.extend(f"{previous} — {problem}" for problem in problems)
+        issues.extend(f"{previous} — {problem}" for problem in dict.fromkeys(problems))
     return issues
 
 
@@ -382,10 +383,27 @@ def enter_with_inputs(args, root, conn, gates, gate, targets, problems):
     current = gates.get(args.phase)
     decisions = IssueDecisions.read(root, args.work_id)
     gate.linked_issues = sorted(set(gate.linked_issues).union(args.issue_id))
+    decisions.remember_deadlines(args.phase, gate)
     for key in decisions.scoped_ids(args.phase):
         if decisions.by_id[key]["判定時点"] == "完了前":
             gate.finish_decisions.setdefault(key, "")
-    entry, decision_problems = decisions.check(args.phase, gate, finish=False)
+    input_names = []
+    for path in args.input_evidence:
+        path = (root / path).resolve()
+        input_names.append(path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path))
+    due, findings, gate.obligations, gate.obligation_evidence = required_decisions(
+        root, args.phase, gate, gates, decisions, input_names, (), point="start")
+    # Keep the original sources of decisions even if a repeated start omits --input-evidence.
+    discovered = {item["source"] for item in gate.obligations}
+    source_paths = set(input_names) | gate.obligation_evidence.keys()
+    gate.obligation_inputs = sorted(set(gate.obligation_inputs) | (discovered & source_paths))
+    for name in gate.obligation_inputs:
+        try:
+            gate.obligation_evidence[name] = digest(root / name)
+        except OSError as error:
+            findings.append(f"判定期限を登録した原資料を確認する。{name} — {error}")
+    problems.extend(findings)
+    entry, decision_problems = decisions.check(args.phase, gate, finish=False, obligations=due)
     problems.extend(decision_problems)
     if args.no_external:
         readiness.register(conn, root, args.work_id)
@@ -398,6 +416,13 @@ def enter_with_inputs(args, root, conn, gates, gate, targets, problems):
     if problems:
         gate.entry_decisions = entry
         gate.status, gate.restart_required, gate.issues = "保留", True, []
+        # Status rechecks the current sources and ledger. A resolved question must not
+        # reappear as unasked just because it blocked the previous start attempt.
+        for name in input_names:
+            try:
+                gate.inputs[name] = digest(root / name)
+            except OSError:
+                gate.issues.append(f"着手時に確認できなかった入力資料 {name} を指定して start を再実行する")
         save_gate(conn, args.work_id, args.phase, gate)
         invalidate_following(conn, args.work_id, gates, scope, args.phase)
         return Decision("保留", problems)
@@ -445,7 +470,9 @@ def enter_with_inputs(args, root, conn, gates, gate, targets, problems):
     gate = Gate(args.mode, scope, targets, inputs, legacy_tests=bool(current and current.legacy_tests),
                 target_checks=checks, linked_issues=gate.linked_issues,
                 document_issues=gate.document_issues, entry_decisions=entry, finish_decisions=gate.finish_decisions,
-                design_inputs=design_inputs, change_plan=gate.change_plan)
+                design_inputs=design_inputs, change_plan=gate.change_plan, obligations=gate.obligations,
+                obligation_inputs=gate.obligation_inputs, obligation_evidence=gate.obligation_evidence,
+                decision_deadlines=gate.decision_deadlines)
     gate.external_entry = external.versions if resources.record or args.phase in readiness.REVIEWED_PHASES else None
     save_gate(conn, args.work_id, args.phase, gate)
     invalidate_following(conn, args.work_id, gates, scope, args.phase)
@@ -469,6 +496,7 @@ def finish_phase(
 
     decisions = IssueDecisions.read(root, args.work_id)
     gate.linked_issues = sorted(set(gate.linked_issues).union(args.issue_id))
+    decisions.remember_deadlines(args.phase, gate)
     issues = []
     documents: dict[str, str] = {}
     evidence: dict[str, str] = {}
@@ -494,12 +522,14 @@ def finish_phase(
     external = resources.assess(args.phase, "finish")
     issues.extend(external.problems)
     issues.extend(resources.entry_changes(args.phase, gate.external_entry))
-    for paths, fingerprints in ((args.document, documents), (args.evidence, evidence)):
+    submitted_evidence: dict[str, str] = {}
+    for paths, fingerprints in ((args.document, documents), (args.evidence, submitted_evidence)):
         for path in paths:
             try:
                 fingerprints.update(fingerprint(root, [path]))
             except (OSError, ValueError) as error:
                 issues.append(f"資料を読み取れない。{path} — {error}")
+    evidence.update(submitted_evidence)
 
     sections = []
     inspected = []
@@ -528,8 +558,15 @@ def finish_phase(
         for row in section_rows(document, section, all_tables=True) for value in row.values()
     ))
     issues.extend(resources.reference_problems(gate.external_refs))
-    gate.document_issues = sorted(issue_references(args.phase, inspected))
-    decision_versions, decision_issues = decisions.check(args.phase, gate, finish=True)
+    due, findings, obligations, references = required_decisions(
+        root, args.phase, gate, gates, decisions, gate.inputs, documents, point="finish", evidence=submitted_evidence)
+    gate.document_issues = sorted(issue_references(args.phase, inspected) | due)
+    decision_versions, decision_issues = decisions.check(args.phase, gate, finish=True, obligations=due)
+    decision_issues.extend(findings)
+    for name, version in references.items():
+        if name in evidence and evidence[name] != version:
+            issues.append(f"照合中に工程判断の原資料が変更された。{name}")
+        evidence[name] = version
     entry, entry_problems = decisions.check(args.phase, gate, finish=False)
     decision_issues.extend(entry_problems)
     decision_issues.extend(changed_decisions(gate.entry_decisions, entry, "start"))
@@ -590,7 +627,8 @@ def finish_phase(
     decision_issues.extend(previous_issues(root, gates, gate.scope, args.phase, decisions))
     _, target_problems = stored_target_checks(root, gates, args.phase)
     issues.extend(target_problems)
-    issues.extend(changed_files(root, gate.inputs, gate.design_inputs or {}, documents, evidence, verified))
+    issues.extend(changed_files(root, gate.inputs, gate.obligation_evidence, gate.design_inputs or {}, documents,
+                                evidence, verified))
     if args.phase == "release":
         gate.release_review = args.review
         if "公開不可" in publication_decisions:
@@ -608,14 +646,16 @@ def finish_phase(
             or gate.finish_decisions != decision_versions or (gate.screen_decisions or {}) != screens
             or gate.exclusion_decisions != exclusions
             or gate.document_issues != prior_references or gate.external_finish != external_finish
-            or gate.defect_checks != defect_checks or gate.change_review != change_review):
+            or gate.defect_checks != defect_checks or gate.change_review != change_review or gate.obligations != obligations):
         invalidate_following(conn, args.work_id, gates, gate.scope, args.phase)
     gate.external_finish = external_finish
     gate.defect_checks = defect_checks
     gate.change_review = change_review
+    gate.obligations = obligations
     gate.status = status
     gate.documents = documents
     gate.evidence = evidence
+    gate.decision_review_sources = sorted(submitted_evidence)
     gate.finish_decisions = decision_versions
     gate.screen_decisions = screens
     gate.exclusion_decisions = exclusions
@@ -674,9 +714,11 @@ def show_status(root: Path, work_id: str, gates: dict[str, Gate], plans: dict, a
         if gate.change_plan:
             details.append(f"リリース後の変更 {gate.change_plan['record']} — 現行リリース版 {gate.change_plan.get('version', '未登録')}")
         details.extend(change_control.summary(gate.change_review))
-        print_report(f"{phase} {status}  {display_datetime(gate.updated)}", details + gate.issues + issues + counts, gate.note)
+        print_report(f"{phase} {status}  {display_datetime(gate.updated)}",
+                     list(dict.fromkeys([*details, *issues, *gate.issues, *counts])), gate.note)
         relevant = (set(gate.linked_issues) | set(gate.document_issues) | gate.exclusion_decisions.keys()
-                    | gate.entry_decisions.keys() | gate.finish_decisions.keys() | decisions.scoped_ids(phase))
+                    | gate.entry_decisions.keys() | gate.finish_decisions.keys() | gate.decision_deadlines.keys()
+                    | decisions.scoped_ids(phase))
         if relevant:
             print(f"  課題 ID {', '.join(sorted(relevant))}")
         if gate.targets:
@@ -685,6 +727,7 @@ def show_status(root: Path, work_id: str, gates: dict[str, Gate], plans: dict, a
             print(f"  着手時の照合 {key} — {result}")
         for label, files in (
             ("入力", gate.inputs),
+            ("決定の参照資料", gate.obligation_evidence),
             ("設計図・付表", gate.design_inputs or {}),
             ("文書", gate.documents),
             ("証跡", gate.evidence),
@@ -692,6 +735,17 @@ def show_status(root: Path, work_id: str, gates: dict[str, Gate], plans: dict, a
             for path in files:
                 print(f"  {label} {path}")
     return 0
+
+
+def entry_problems(root, phase, gate, gates, decisions):
+    """Recheck entry decisions before an in-phase task or test uses its inputs."""
+    due, problems, _, _ = required_decisions(root, phase, gate, gates, decisions, gate.inputs, (), point="start")
+    entry, pending = decisions.check(phase, gate, finish=False, obligations=due)
+    problems.extend(pending)
+    problems.extend(changed_decisions(gate.entry_decisions, entry, "start"))
+    problems.extend(changed_files(root, gate.inputs, gate.obligation_evidence, gate.design_inputs or {}))
+    problems.extend(previous_issues(root, gates, gate.scope, phase, decisions))
+    return problems
 
 
 def journal_action(args, root, conn, gates):
@@ -737,10 +791,7 @@ def journal_action(args, root, conn, gates):
         if not gate or gate.restart_required:
             raise ValueError(f"{phase} の着手を start で確認する")
         decisions = IssueDecisions.read(root, args.work_id)
-        entry, problems = decisions.check(phase, gate, finish=False)
-        problems.extend(changed_decisions(gate.entry_decisions, entry, "start"))
-        problems.extend(previous_issues(root, gates, gate.scope, phase, decisions))
-        problems.extend(changed_files(root, gate.inputs, gate.design_inputs or {}))
+        problems = entry_problems(root, phase, gate, gates, decisions)
         checked, target_problems = stored_target_checks(root, gates, phase)
         problems.extend(target_problems)
         if problems:
@@ -843,13 +894,11 @@ def main() -> int:
                     if not gate or gate.restart_required or gate.status == "通過":
                         raise ValueError(f"{args.phase} の着手を start で確認する")
                     decisions = IssueDecisions.read(root, args.work_id)
-                    problems = previous_issues(root, gates, gate.scope, args.phase, decisions)
-                    entry, problems_now = decisions.check(args.phase, gate, finish=False)
-                    problems.extend(problems_now + changed_decisions(gate.entry_decisions, entry, "start"))
+                    problems = entry_problems(root, args.phase, gate, gates, decisions)
                     resources = readiness.Review.read(root, args.work_id, conn)
                     problems.extend(resources.entry_changes(args.phase, gate.external_entry))
                     assessment = resources.assess(args.phase, "task", args.task_id)
-                    problems.extend(assessment.problems + changed_files(root, gate.inputs))
+                    problems.extend(assessment.problems)
                     if problems:
                         raise ValueError("、".join(problems))
                     print_report(f"{args.task_id} 着手可", assessment.details)

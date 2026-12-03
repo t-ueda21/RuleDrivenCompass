@@ -216,7 +216,7 @@ class ExcelBooksTests(unittest.TestCase):
         _, on_hold = workbook_contents(book)
         self.assertEqual(on_hold.count("確認依頼"), 1)
         self.assertIn(fields["顧客向け確認事項"], on_hold)
-        self.issue("decide", "Q-021", {"確認先": "予約業務責任者", "回答・決定内容": "社内限定の顧客回答記録",
+        self.issue("decide", "Q-021", {"確認先": "予約業務責任者", "回答・決定内容": "受取開始の24時間前まで。期限ちょうどを含む。",
                                       "判断根拠・参照先": "社内限定の根拠",
                                       "顧客向け決定内容": "受取開始の24時間前まで。期限ちょうどを含む。"},
                    "--answer-quote", "社内限定の原文。期限は受取の24時間前まで。")
@@ -227,8 +227,10 @@ class ExcelBooksTests(unittest.TestCase):
             return "".join(ElementTree.fromstring(data).itertext())
         self.assertNotIn("Q-021", sheet("確認待ち"))
         self.assertIn("期限ちょうどを含む", sheet("決定履歴"))
-        self.issue("reflect", "Q-021", {"反映先": "R-12、AC-12", "反映確認・証跡": "社内限定の照合",
-                                       "顧客向け反映先": "R-12"}, "--evidence", str(self.report))
+        spec = self.docs / "取消仕様.md"
+        spec.write_text("## R-12 予約取消\n受取開始の24時間前まで。\n\n## AC-12 取消期限\n期限ちょうどを含む。\n", encoding="utf-8")
+        self.issue("reflect", "Q-021", {"反映先": "R-12 ← 受取開始の24時間前まで\nAC-12 ← 期限ちょうどを含む",
+                                       "反映確認・証跡": "社内限定の照合", "顧客向け反映先": "R-12"}, "--evidence", str(spec))
         self.export("--audience", "customer", log)
         self.assertEqual(sheet("決定履歴").count("Q-021"), 1)
         self.assertIn("R-12", sheet("決定履歴"))

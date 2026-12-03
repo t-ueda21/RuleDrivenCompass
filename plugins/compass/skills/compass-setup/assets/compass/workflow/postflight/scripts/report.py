@@ -9,6 +9,7 @@ from pathlib import Path
 FRAMEWORK = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(FRAMEWORK / "documents/scripts"))
 from issue_log import customer_question, direct_questions, question_subject, read_ledger, reflection_problems
+from phase_obligations import compact, subjects
 from rdc_dates import display_date_field
 
 
@@ -59,11 +60,11 @@ def remaining_phase(project: Path, work_id: str) -> tuple[str, str] | None:
     return work_state(project, work_id)[1]
 
 
-def work_state(project: Path, work_id: str, request: str = "", records=None) -> tuple[list[dict], tuple[str, str] | None]:
-    return scoped_state(project, {work_id}, set(ISSUE_ID.findall(request)), records)
+def work_state(project: Path, work_id: str, request: str = "", records=None, *, unresolved=None) -> tuple[list[dict], tuple[str, str] | None]:
+    return scoped_state(project, {work_id}, set(ISSUE_ID.findall(request)), records, unresolved=unresolved)
 
 
-def scoped_state(project: Path, works: set[str], named: set[str], records=None) -> tuple[list[dict], tuple[str, str] | None]:
+def scoped_state(project: Path, works: set[str], named: set[str], records=None, *, unresolved=None) -> tuple[list[dict], tuple[str, str] | None]:
     """Only a named work imports its gates. A named issue imports exactly that row."""
     from gate_snapshot import inspect_work
 
@@ -71,29 +72,33 @@ def scoped_state(project: Path, works: set[str], named: set[str], records=None) 
     issue_ids = named.copy()
     phase = None
     for work in sorted(works):
-        remaining, links = inspect_work(project, work, rows, history)
+        remaining, links = inspect_work(project, work, rows, history, unresolved=unresolved if phase is None else None)
         issue_ids.update(links)
         phase = phase or remaining
     pending = []
+    events = {e["課題 ID"]: e for e in history if e["操作"] == "決定"}
     for row in rows:
         if row.get("作業 ID") not in works and row["課題 ID"] not in issue_ids:
             continue
         if row["状態"] != "完了":
             pending.append(row)
         elif row.get("確認版", "").strip():
-            problems = reflection_problems(project, row)
+            event = events.get(row["課題 ID"])
+            problems = reflection_problems(project, row, decided_target=(event or {}).get("反映先", ""), decision_event=event)
             if problems:
                 # Preserve the recorded state. This observation belongs only to the current report.
                 pending.append({**row, "反映版の不一致": problems})
     return pending, phase
 
 
-def phase_action(phase: tuple[str, str]) -> str:
+def phase_action(phase: tuple[str, str], unresolved=()) -> str:
     name, status = phase
     target = f"{PHASE_NAMES[name]}（{name}）"
     if status == "未着手":
         return f"開発側が{target}の着手判定を行う。"
     if status == "保留":
+        if unresolved:
+            return f"開発側が{target}で「{unresolved[0]}」の決定根拠と成果物の記載を照合する。"
         return f"開発側が{target}の保留理由と現在の証跡を工程ゲートで再判定する。"
     return f"開発側が{target}の成果物を工程の完了条件と照合する。"
 
@@ -248,12 +253,18 @@ def selected_issue(action: str, pending: list[dict]) -> dict:
     return row
 
 
-def validate_action(action: str, pending: list[dict], may_finish: bool, phase: tuple[str, str] | None) -> None:
+def validate_action(action: str, pending: list[dict], may_finish: bool, phase: tuple[str, str] | None,
+                    unresolved=()) -> None:
     # A quoted ledger question can itself contain punctuation or a reference to another issue.
     if not action or len(action.splitlines()) != 1:
         raise ValueError("次に行う操作を一件、一行で記載する。")
     if canonical_issue(action, pending) is not None:
         return
+    due_here = unresolved or [question_subject(row) for row in pending if phase and row.get("判定工程") == phase[0]]
+    if due_here and re.search(r"(?:後日|後ほど|別途|(?:後工程|次(?:の)?工程|次フェーズ)(?:に|で|へ))"
+                              r"(?:改めて|別途)?(?:決定|判断|確定|検討|先送り|持ち越[しす]|引き?継[ぎぐ])"
+                              r"(?:する|します|予定)?[。．.]?$", action):
+        raise ValueError(f"現在の工程で必要な決定の先送りはできない。対象：{due_here[0]}")
     if re.search(r"[。！？](?=\s*\S)|\s[2-9][.)．]\s", action):
         raise ValueError("次に行う操作を一件、一行で記載する。")
     if action == NONE:
@@ -271,6 +282,11 @@ def validate_action(action: str, pending: list[dict], may_finish: bool, phase: t
         selected_issue(action, pending)
     elif phase and phase[0] not in action and PHASE_NAMES[phase[0]] not in action:
         raise ValueError("次の操作に、今回の工程名と具体的な作業を記載する。")
+    elif unresolved:
+        text = compact(action)
+        if (not any(term in text for topic in unresolved for term in subjects(topic))
+                or not re.search(r"決定|確定|登録|反映|照合|検証|修正|質問|回答|記録|記載", action)):
+            raise ValueError(f"未確定の項目と解消する操作を具体化する。対象：{unresolved[0]}")
 
 
 def no_in_scope_gap(value: str) -> bool:
@@ -292,7 +308,7 @@ def parse_json(text: str):
         raise ValueError("最終報告の JSON を読み取れなかった。") from None
 
 
-def validate_report(report: dict, pending: list[dict], phase: tuple[str, str] | None = None) -> None:
+def validate_report(report: dict, pending: list[dict], phase: tuple[str, str] | None = None, *, unresolved=()) -> None:
     if not isinstance(report, dict) or set(report) != {"status", *FIELDS}:
         raise ValueError("最終報告に必要な項目が揃っていない。")
     for value in report.values():
@@ -314,13 +330,13 @@ def validate_report(report: dict, pending: list[dict], phase: tuple[str, str] | 
     may_finish = (not phase and report["status"] in CAN_FINISH and no_in_scope_gap(report["unperformed"].strip())
                   and no_in_scope_gap(report["unknowns"].strip()))
     validate_customer_question(report["result"] + "\n" + report["unknowns"], pending, report["next_action"])
-    validate_action(report["next_action"].strip(), pending, may_finish, phase)
+    validate_action(report["next_action"].strip(), pending, may_finish, phase, unresolved)
 
 
-def validate_message(text: str, pending: list[dict], phase: tuple[str, str] | None = None) -> str:
+def validate_message(text: str, pending: list[dict], phase: tuple[str, str] | None = None, *, unresolved=()) -> str:
     if text.lstrip().startswith("{"):
         report = parse_json(text)
-        validate_report(report, pending, phase)
+        validate_report(report, pending, phase, unresolved=unresolved)
         return report["next_action"].strip()
     # Codex may attach a machine-readable memory citation after the visible final field.
     text = re.sub(r"\n<oai-mem-citation>\s*<citation_entries>[^<]*</citation_entries>\s*"
@@ -344,14 +360,14 @@ def validate_message(text: str, pending: list[dict], phase: tuple[str, str] | No
     if (len(sections) > 1 or completed_work) and (list(sections) != list(FIELDS.values()) or not all(sections.values())):
         raise ValueError("作業結果を報告するときは所定の五項目を順に記載する。")
     action = re.sub(r"^(?:[-*+]\s+|1[.)]\s+)", "", sections[NEXT][0])
-    unresolved = re.search(r"(?:保留|失敗|(?:確認|回答)待ち|未完了|中断)(?:した|しました|です|だよ|だ)?[。！!]?\s*$", conclusion)
-    may_finish = not phase and not unresolved and not conclusion.endswith(("?", "？"))
+    unfinished_status = re.search(r"(?:保留|失敗|(?:確認|回答)待ち|未完了|中断)(?:した|しました|です|だよ|だ)?[。！!]?\s*$", conclusion)
+    may_finish = not phase and not unfinished_status and not conclusion.endswith(("?", "？"))
     for key in ("unknowns", "unperformed"):
         if FIELDS[key] in sections:
             may_finish = may_finish and no_in_scope_gap(" ".join(sections[FIELDS[key]]))
     validate_customer_question("\n".join([*body, *sections.get(FIELDS["result"], []),
                                           *sections.get(FIELDS["unknowns"], [])]), pending, action)
-    validate_action(action, pending, may_finish, phase)
+    validate_action(action, pending, may_finish, phase, unresolved)
     return action
 
 

@@ -9,6 +9,7 @@
 | 着手前 | [作業前 Skill](workflow/preflight/SKILL.md) |
 | 顧客判断が未確定、目的・優先順位・既存案の要否に関する確認 | [質問と判断の基準](workflow/clarify-purpose/SKILL.md)、[課題管理 Skill](workflow/issue-tracking/SKILL.md) |
 | 作業・検証 | [ワークフロー](workflow/README.md)、[工程 Skill と成果物テンプレート](workflow/phase/README.md)、[技術ガイド](guide/README.md) |
+| 各工程で期限を迎える決定、成果物への反映、次工程への移行 | [工程の決定事項と反映確認](documents/phase-decisions.md) |
 | リリース後の機能追加・変更・修正・廃止 | [変更管理 Skill](workflow/change-control/SKILL.md)。現行版、影響する設計書・試験・利用資料・配布物を編集前に特定する。 |
 | 試験前の計画・各回の実行・初回と最終の報告 | [試験の初回記録](documents/test-history.md) |
 | 記事の構成設計・執筆・レビュー | [記事作成・レビューの基準](documents/article-standards.md) |

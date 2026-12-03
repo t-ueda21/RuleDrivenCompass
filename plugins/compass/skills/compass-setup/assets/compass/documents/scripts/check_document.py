@@ -26,6 +26,15 @@ MARKDOWN = MarkdownIt("commonmark").enable("table")
 MODE_LABELS = {"本番必須": "production", "試作必須": "poc"}
 SECTION_LABEL = re.compile(r"（(必須|本番必須|試作必須|補足)）$")
 TEST_OUTCOMES = ("合格", "不合格", "判定不能", "実施不能")
+# Match the entire value. A product rule such as 「審査中は保留と表示する」 is a real outcome.
+DEFERRED_VALUE = re.compile(
+    r"(?:(?:[^。！？、,;；（）()\n]{1,80}?(?:は|[:：]))\s*)?"
+    r"(?:(?:未決定|未決|検討中|調整中|協議中|保留中|未決着|TBC)"
+    r"|(?:決定|確定|確認|検討)(?:は|を)(?:後日|後ほど|別途)"
+    r"|(?:後日|後ほど|別途|(?:次の?工程|次フェーズ|後工程|次回)(?:に|で|へ)?)"
+    r"(?:改めて|別途)?(?:決定|確定|確認|検討|調整|協議|判断|対応|先送り|持ち越[しす]|引き?継[ぎぐ])"
+    r"|(?:必要に応じて|適宜)(?:対応|検討|判断|調整))"
+    r"(?:する(?:予定)?|します|予定|とする)?(?:[（(][^（）()]*[）)])?[。．.]?", re.I)
 CASE = "ケース ID・項目名"
 CASE_SECTION = "試験ケース（必須）"
 RUN_SECTION = "実行結果（必須）"
@@ -384,7 +393,13 @@ def check_table(
                 continue
             if header == "状況" and value in STATUS_LABELS and reason_column is not None:
                 value = f"{value}（{row[reason_column]}）"
-            error = trial_list_error(header, value) if header in content_fields else cell_error(value, required and not conditional)
+            mandatory = required and not conditional
+            error = trial_list_error(header, value) if header in content_fields else cell_error(value, mandatory)
+            if mandatory and not error:
+                actual = visible_text(value).strip()
+                status_column = (fixed_labels and index > 0 and label.endswith(("状況", "状態"))) or header.endswith(("状況", "状態", "判定"))
+                if DEFERRED_VALUE.fullmatch(actual) or (not status_column and actual.rstrip("。") in {"確認済み", "反映済み", "対応済み"}):
+                    error = "工程完了に必要な内容がない。決定値・具体的な結果を原資料と照合して記入する"
             if error:
                 errors.append(f"{label}／{header} — {error}")
     return errors

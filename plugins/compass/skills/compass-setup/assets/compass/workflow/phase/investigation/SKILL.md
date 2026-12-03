@@ -34,4 +34,6 @@ description: Use when the RDC work scope includes investigation (調査), such a
 
 ## 完了条件
 
+調査の採否に必要な料金・契約条件などは、出典の値と調査結論の対象を照合する。採否を左右する未確定事項を残して調査完了にしない。[工程の決定事項と反映確認](../../../documents/phase-decisions.md)
+
 調査の問いに対して、確認した結果と根拠をたどれる。判断が残る点は未確認事項として特定できる。

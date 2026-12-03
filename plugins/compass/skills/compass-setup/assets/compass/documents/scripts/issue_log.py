@@ -19,6 +19,7 @@ from pathlib import Path, PureWindowsPath
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
+import decision_contents
 import issue_store
 from rdc_dates import DATE_TOKEN, display_date_field, display_datetime, iso_date as iso_day, jst_today
 
@@ -389,6 +390,8 @@ def matches_compacted_digest(path: Path, digest: str) -> bool:
 
 def evidence_file(root: Path, name: str) -> Path:
     base = root.resolve()
+    if ".." in PureWindowsPath(name).parts:
+        raise ValueError(f"案件内の証跡ファイルを上位参照なしで指定してください。{name}")
     path = (base / name).resolve(strict=True)
     if not path.is_relative_to(base) or not path.is_file() or path in {
         (base / LEDGER).resolve(), (base / LEDGER).with_suffix(".lock").resolve(),
@@ -407,8 +410,24 @@ def evidence_digest(root: Path, name: str) -> tuple[str, str]:
     return path.relative_to(root.resolve()).as_posix(), digest.hexdigest()
 
 
-def reflection_problems(root: Path, row: dict[str, str]) -> list[str]:
-    """Compare all versioned project evidence against the bytes currently on disk."""
+def check_recorded_decision(row, event):
+    if not event:
+        return
+    if row.get("回答・決定内容") != event.get("回答・決定内容"):
+        raise ValueError("課題の回答・決定内容が決定時の記録と一致しません。決定履歴を照合してください。")
+    if event.get("判断区分") == "顧客判断":
+        reason = event.get("操作理由", "").rsplit("　回答原文「", 1)
+        quote = reason[-1] if len(reason) > 1 else reason[0].removeprefix("回答原文「")
+        if (len(reason) > 1 or quote != reason[0]) and quote.endswith("」"):
+            decision_contents.check_answer_quote(event["回答・決定内容"], quote[:-1])
+
+
+def reflection_problems(root: Path, row: dict[str, str], *, decided_target="", decision_event=None) -> list[str]:
+    """Check each reviewed version, then compare the registered decision with its actual targets."""
+    try:
+        check_recorded_decision(row, decision_event)
+    except ValueError as exc:
+        return [str(exc)]
     try:
         versions = json.loads(row.get("確認版", ""), object_pairs_hook=fields_object)
         if not isinstance(versions, dict) or not versions:
@@ -427,6 +446,8 @@ def reflection_problems(root: Path, row: dict[str, str]) -> list[str]:
                 raise ValueError("反映確認時のパスまたは版と一致しません")
         except (OSError, RuntimeError, ValueError) as exc:
             problems.append(f"{name} の確認版を照合できません。{exc}")
+    if not problems:
+        problems = decision_contents.problems(root, row, versions, decided_target)
     return problems
 
 
@@ -567,7 +588,7 @@ def reclassification_basis(root, fields, reason, quote, evidence):
     return f"{reason}（{relative}）", f"{reason}（{relative}、SHA-256 {hashlib.sha256(raw).hexdigest()}、原文「{quote}」）"
 
 
-def transition(row, op, fields, day, reason, evidence, root, answer_quote):
+def transition(row, op, fields, day, reason, evidence, root, answer_quote, decided_target="", decision_event=None):
     old_status = row[STATE]
     basis = ""
     event_reason = reason
@@ -616,9 +637,12 @@ def transition(row, op, fields, day, reason, evidence, root, answer_quote):
             require_text(row["決定責任者"], "決定責任者")
         for key in DECISION:
             require_text(fields.get(key, ""), key)
+        if gated:
+            decision_contents.outcomes(fields["回答・決定内容"])
         if row["判断区分"] == "顧客判断":
             customer_contact(fields.get("確認先", ""))
             source_text(answer_quote, "顧客の回答原文（--answer-quote）")
+            decision_contents.check_answer_quote(fields["回答・決定内容"], answer_quote)
             source_text(fields["判断根拠・参照先"], "回答を受領した発言・資料の参照先")
             event_reason = (reason + "　" if reason else "") + f"回答原文「{answer_quote}」"
         elif answer_quote:
@@ -634,6 +658,8 @@ def transition(row, op, fields, day, reason, evidence, root, answer_quote):
             raise ValueError("反映を確認した資料を --evidence で指定してください。")
         files = dict(evidence_digest(root, name) for name in evidence)
         row["確認版"] = json.dumps(files, ensure_ascii=False, sort_keys=True) if files else ""
+        if gated and (problems := reflection_problems(root, row, decided_target=decided_target, decision_event=decision_event)):
+            raise ValueError(" ".join(problems))
     elif op == "update":
         if "顧客向け決定内容" in fields and old_status not in {"対応待ち", "完了"}:
             raise ValueError("顧客向け決定内容は決定後に更新してください。")
@@ -704,6 +730,16 @@ def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, o
         tail.append({"回答原文": answer_quote})
     signatures = [json_digest([op, actor, specified_day, reason, variant, *tail]) for variant in variants]
     path = root / LEDGER
+    def replay(current, prior):
+        decision = next((e for e in reversed(prior) if e["操作"] == "決定"), None)
+        if op == "decide" and current[STATE] in {"対応待ち", "完了"}:
+            check_recorded_decision(current, decision)
+        if op == "reflect" and current[STATE] == "完了" and current["判定工程"]:
+            target = decision["反映先"] if decision else ""
+            if problems := reflection_problems(root, current, decided_target=target, decision_event=decision):
+                raise ValueError(" ".join(problems) + " 実物を確認後、同じ課題 ID に新しい --operation-id で reflect を記録してください。")
+        return current
+
     with ledger_lock(path):
         before = read_bytes_if_present(path)
         original = before if before is not None else TEMPLATE.read_bytes()
@@ -714,7 +750,8 @@ def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, o
             if used:
                 if used["入力SHA-256"] not in signatures or (key and used[ID] != key):
                     raise ValueError(f"操作 ID は異なる入力・課題で使用済みです。{operation_id}")
-                return next(row for row in current if row[ID] == used[ID])
+                return replay(next(row for row in current if row[ID] == used[ID]),
+                              [e for e in history if e[ID] == used[ID]])
         key, old = select_issue(current, history, key, fields, op == "register")
         prior = [e for e in history if e[ID] == key]
         if not operation_id and any(
@@ -724,7 +761,7 @@ def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, o
                         for variant in variants)
             ) for e in prior
         ):
-            return old
+            return replay(old, prior)
         if expected_revision is not None and (old is None or json_digest([old, prior]) != expected_revision):
             raise ValueError(f"{key} は指定した確認時点の版と一致しません。show --id で現在の判断を確認してください。")
         if op == "register" and old:
@@ -735,7 +772,12 @@ def apply_event(root, op, key, actor, specified_day, reason, fields, evidence, o
         if prior and day < prior[-1]["記録日"]:
             raise ValueError(f"{key} の最新履歴より前の日付では現在の状態を更新できません。")
         old_values = old if old else {**dict.fromkeys(COLUMNS, ""), ID: key, STATE: "未照会", SHARING: PRIVATE}
-        new, event_reason = transition(old_values.copy(), op, fields, day, reason, evidence, root, answer_quote)
+        decision = next((e for e in reversed(prior) if e["操作"] == "決定"), None)
+        approved_target = old_values["反映先"] if old_values[STATE] == "対応待ち" else ""
+        if decision:
+            approved_target = decision["反映先"]
+        new, event_reason = transition(old_values.copy(), op, fields, day, reason, evidence, root, answer_quote,
+                                       approved_target, decision)
         context = {"記録日": day, "記録者": actor, "操作理由": event_reason}
         additions = []
         if old and not prior:

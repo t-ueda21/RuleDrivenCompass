@@ -56,6 +56,19 @@ class ChangeControlTests(unittest.TestCase):
         return self.gate("finish", "--phase", phase, "--document", document, "--evidence", "run.log",
                          "--review", "confirmed", *args, expected=expected)
 
+    def test_delivered_manual_is_not_an_implicit_source_of_phase_decisions(self):
+        self.rows["利用・運用"] = [
+            ["追加", "manual.md", "保留時の操作マニュアルを配布", "内容を照合 [証跡](run.log)"],
+        ]
+        self.record_change()
+        self.start()
+        self.write("design.md", "B-01 重複時は既存の受付IDを返す。")
+        self.write("manual.md", "# 操作マニュアル\n\n受付後、回答に依存する作業は保留。\n")
+        self.assertIn("公開可否 公開可", self.finish())
+        self.assertIn("公開可否 公開可", self.gate("status"))
+        self.assertIn("回答に依存する作業", self.finish("--evidence", "manual.md", expected=1))
+        self.assertIn("公開可否 保留", self.gate("status"))
+
     def test_default_record_holds_unchanged_design_and_rechecks_accepted_files(self):
         self.record_change()
         self.start()

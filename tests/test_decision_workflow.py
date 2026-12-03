@@ -96,7 +96,7 @@ class DecisionWorkflowTests(InstalledBookingProject):
         self.assertIn("要件定義レビューまで", waiting.splitlines()[-1])
         self.assertNotIn(question, waiting.split("次に推奨する作業")[0])
 
-        self.event("Q-021", "decide", {"確認先": "予約業務責任者", "回答・決定内容": "受取開始の24時間前まで。期限ちょうどを含む。",
+        self.event("Q-021", "decide", {"確認先": "予約業務責任者", "回答・決定内容": "受取開始の24時間前まで取消を受け付ける。期限ちょうどを含む。",
                    "判断根拠・参照先": "業務責任者が貸出準備時間を確保するため採用。",
                    "顧客向け決定内容": "受取開始の24時間前まで。期限ちょうどを含む。", "反映先": "R-12・AC-12"},
                    "--answer-quote", "貸出準備のため24時間前まで。期限ちょうどは受け付けます。")
@@ -109,7 +109,8 @@ class DecisionWorkflowTests(InstalledBookingProject):
             self.assertIn(word, next_action)
 
         doc.write_text(accepted, encoding="utf-8")
-        self.event("Q-021", "reflect", {"反映先": "R-12・AC-12", "反映確認・証跡": "期限ちょうどの受付を照合",
+        self.event("Q-021", "reflect", {"反映先": "docs/requirements.md#R-12 ← 受取開始の24時間前まで取消を受け付ける\n"
+                                               "docs/requirements.md#AC-12 ← 期限ちょうどを含む", "反映確認・証跡": "期限ちょうどの受付を照合",
                    "顧客向け反映先": "R-12"}, "--evidence", doc)
         self.assertIn("通過", self.gate("cancel", req, "finish", *finish))
         self.assertIn("R-12", self.customer_rows()["決定履歴"])
@@ -121,7 +122,7 @@ class DecisionWorkflowTests(InstalledBookingProject):
         self.event("Q-022", "register", {"作業 ID": "storage", "発生フェーズ": phase, "判断区分": "開発判断",
                    "決定責任者": "開発側", "確認事項": "予約テーブルの方式", "共有範囲": "内部限定",
                    "判定工程": phase, "判定時点": "完了前"})
-        self.event("Q-022", "decide", {"回答・決定内容": "備品IDと受取枠に一意制約を設定。",
+        self.event("Q-022", "decide", {"回答・決定内容": "備品IDと受取枠の組を一意にする。",
                    "判断根拠・参照先": "同時申込みを1件に制限する。"})
         self.event("Q-022", "reflect", {"反映先": "D-07", "反映確認・証跡": "詳細設計レビュー済み"},
                    "--evidence", design)

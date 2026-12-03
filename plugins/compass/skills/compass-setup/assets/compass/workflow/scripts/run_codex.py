@@ -76,14 +76,15 @@ def main(argv=None) -> int:
         return failure("依頼文を読み取れなかった。", "依頼文の入力を確認した。", "今回の依頼内容",
                        "今回の依頼文を空でない UTF-8 テキストで指定する。")
     try:
-        pending, phase = work_state(project, work, request)
+        unresolved = []
+        pending, phase = work_state(project, work, request, unresolved=unresolved)
         context = f"未完了課題 {len(pending)} 件。"
         if pending:
             context += "台帳に基づく次の操作の候補 " + json.dumps([recommend(row) for row in pending], ensure_ascii=False)
             unasked = [customer_question(row) for row in pending if needs_question(row)]
             if unasked:
                 context += " 未照会の顧客判断はresultで利用者に直接質問する。 " + json.dumps(unasked, ensure_ascii=False)
-        context += " 次の工程操作 " + phase_action(phase) if phase else " 未完了工程の登録なし。"
+        context += " 次の工程操作 " + phase_action(phase, unresolved) if phase else " 未完了工程の登録なし。"
     except (OSError, ValueError):
         context = "開始時点の案件台帳を読み取れなかった。"
     prompt = (f"作業 ID　{work}\n依頼を一度実施し、最終応答は RDC の報告スキーマで返す。"
@@ -117,13 +118,14 @@ def main(argv=None) -> int:
         return failure("Codex CLI の実行環境を起動できなかった。", "起動エラーを確認した。", "Codex CLI の利用可否",
                        "実行環境で codex --version を確認する。")
     try:
-        pending, phase = work_state(project, work, request)
+        unresolved = []
+        pending, phase = work_state(project, work, request, unresolved=unresolved)
     except (OSError, ValueError) as error:
         return failure("案件の台帳を確認できず、作業の完了を判定できなかった。", f"対象の台帳の照合結果　{error}",
                        "今回の課題・工程の状態", f"作業 ID {work} の台帳の該当箇所を確認する。")
     try:
         report = parse_json(raw)
-        validate_report(report, pending, phase)
+        validate_report(report, pending, phase, unresolved=unresolved)
     except (ValueError, RecursionError) as error:
         action = f"作業 ID {work} の既存の差分・実行記録から最終報告を作成する。"
         unknown = "元の依頼の達成状況"
@@ -133,7 +135,7 @@ def main(argv=None) -> int:
             if needs_question(row):
                 unknown += "。\n" + customer_question(row)
         elif phase:
-            action = phase_action(phase)
+            action = phase_action(phase, unresolved)
         return failure("Codex の実行後、最終報告を確定できなかった。", f"最終報告の検証結果　{error}",
                        unknown, action)
     if pending:

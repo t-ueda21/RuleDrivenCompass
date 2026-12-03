@@ -5,6 +5,7 @@
 | 読者向けの書き方、必須欄と補足欄の記入 | [工程文書の書き方と確認](document-records.md) |
 | 記事の構成設計・執筆・レビュー | [記事作成・レビューの基準](article-standards.md) |
 | 工程の着手・完了判定 | [フェーズゲート](phase-gates.md) |
+| 原文の決定事項、工程期限、成果物の実値の照合 | [工程の決定事項と反映確認](phase-decisions.md) |
 | リリース後の追加機能、仕様変更、影響資料の改訂 | [変更管理 Skill](../workflow/change-control/SKILL.md)、[変更影響記録](../workflow/change-control/references/change-impact-template.md) |
 | クラウド・権限・試験端末の準備、実接続・実機での観測 | [外部サービス・実機の準備確認](readiness.md) |
 | 試験計画、共通準備、初回・再試験の履歴、総合試験の条件別実測 | [試験の初回記録](test-history.md) |

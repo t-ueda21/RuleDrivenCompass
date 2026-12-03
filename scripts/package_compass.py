@@ -92,6 +92,7 @@ def check_plugin_entries(manifest: dict, files: dict[str, bytes]) -> None:
                  "workflow/postflight/scripts/report.py", "workflow/postflight/references/report.schema.json",
                  "workflow/scripts/run_codex.py", "documents/scripts/design_files.py", "documents/scripts/excel_figures.py",
                  "documents/scripts/excel_provenance.py", "documents/scripts/change_control.py",
+                 "documents/scripts/phase_obligations.py", "documents/scripts/decision_contents.py", "documents/phase-decisions.md",
                  "workflow/change-control/SKILL.md", "workflow/change-control/references/change-impact-template.md",
                  "documents/scripts/readiness.py", "documents/scripts/defect_tracking.py", "documents/scripts/rdc_dates.py",
                  "documents/scripts/acceptance.py", "documents/scripts/test_preparation.py",

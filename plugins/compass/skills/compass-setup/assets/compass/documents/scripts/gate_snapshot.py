@@ -11,6 +11,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import readiness
+import phase_obligations
 from issue_log import (
     CHOICES, LEDGER, PHASES, cells, customer_contact, customer_question, iso_day, matches_compacted_digest, read_ledger,
     reflection_problems, require_text,
@@ -69,6 +70,12 @@ class Gate:
     exclusion_decisions: dict[str, str] = field(default_factory=dict)
     change_plan: dict | None = None
     change_review: dict | None = None
+    # Retain a discovered deadline across retries, including an unsuccessful finish.
+    obligations: list[dict] = field(default_factory=list)
+    obligation_inputs: list[str] = field(default_factory=list)
+    obligation_evidence: dict[str, str] = field(default_factory=dict)
+    decision_review_sources: list[str] | None = None
+    decision_deadlines: dict[str, str] = field(default_factory=dict)
 
 
 def digest(path: Path) -> str:
@@ -203,7 +210,7 @@ def legacy_screen_tickets(root: Path, documents: dict[str, str]) -> set[str]:
     return tickets
 
 
-def completion_problems(root: Path, row: dict[str, str]) -> list[str]:
+def completion_problems(root: Path, row: dict[str, str], *, decision_event=None) -> list[str]:
     key = row["課題 ID"]
     fields = ["決定責任者", "回答・決定内容", "判断根拠・参照先", "反映先", "反映確認・証跡"]
     if row["判断区分"] == "顧客判断":
@@ -230,7 +237,9 @@ def completion_problems(root: Path, row: dict[str, str]) -> list[str]:
     except ValueError:
         missing.append("回答・決定日")
     problems = [f"課題 {key} の完了根拠が不足している。{'、'.join(missing)}"] if missing else []
-    problems.extend(f"課題 {key} — {problem}" for problem in reflection_problems(root, row))
+    target = (decision_event or {}).get("反映先", "")
+    problems.extend(f"課題 {key} — {problem}" for problem in
+                    reflection_problems(root, row, decided_target=target, decision_event=decision_event))
     return problems
 
 
@@ -244,6 +253,7 @@ class IssueDecisions:
     revisions: Counter[str]
     error: str = ""
     verified: dict[str, list[str]] = field(default_factory=dict)
+    decision_events: dict[str, dict] = field(default_factory=dict)
 
     @classmethod
     def read(cls, root: Path, work_id: str) -> "IssueDecisions":
@@ -257,7 +267,8 @@ class IssueDecisions:
     def from_rows(cls, root: Path, work_id: str, current: list[dict], history: list[dict]) -> "IssueDecisions":
         # A repeated decision after reopening requires review even if the answer is identical.
         revisions = Counter(e["課題 ID"] for e in history if e["操作"] in {"再検討", "決定", "反映"})
-        return cls(root, work_id, {row["課題 ID"]: row for row in current}, revisions)
+        events = {e["課題 ID"]: e for e in history if e["操作"] == "決定"}
+        return cls(root, work_id, {row["課題 ID"]: row for row in current}, revisions, decision_events=events)
 
     def version(self, row: dict[str, str], fields: tuple[str, ...]) -> str:
         values = [self.revisions[row["課題 ID"]], *(row.get(key, "") for key in fields)]
@@ -267,17 +278,23 @@ class IssueDecisions:
         return {key for key, row in self.by_id.items()
                 if row.get("作業 ID") == self.work_id and row.get("判定工程") == phase}
 
+    def remember_deadlines(self, phase: str, gate: Gate):
+        for key in self.scoped_ids(phase):
+            timing = self.by_id[key].get("判定時点", "")
+            if timing == "着手前" or key not in gate.decision_deadlines:
+                gate.decision_deadlines[key] = timing
+
     def exclusion_versions(self, tickets: set[str]) -> dict[str, str]:
         fields = ("状態", "判断区分", "決定責任者", "確認先", "回答・決定日", "回答・決定内容", "判断根拠・参照先")
         return {key: self.version(self.by_id[key], fields) if key in self.by_id else "" for key in tickets}
 
-    def check(self, phase: str, gate: Gate, *, finish: bool) -> tuple[dict[str, str], list[str]]:
+    def check(self, phase: str, gate: Gate, *, finish: bool, obligations=()) -> tuple[dict[str, str], list[str]]:
         saved = gate.finish_decisions if finish else gate.entry_decisions
         if self.error:
             return saved.copy(), [self.error]
         scoped = self.scoped_ids(phase)
         # Retain previously checked IDs even when the row or the ledger disappears.
-        required = scoped | set(gate.linked_issues) | saved.keys()
+        required = scoped | set(gate.linked_issues) | saved.keys() | gate.decision_deadlines.keys() | set(obligations)
         references = set(gate.document_issues)
         if finish:
             required.update(references)
@@ -291,7 +308,8 @@ class IssueDecisions:
                 versions[key] = ""
                 problems.append(f"課題 {key} を課題管理表で特定できない。登録先と ID を確認する")
                 continue
-            if key not in scoped and key not in gate.linked_issues and key not in due_references:
+            if (key not in scoped and key not in gate.linked_issues and key not in due_references
+                    and key not in obligations and key not in gate.decision_deadlines):
                 if key in references:
                     # A registered handoff remains visible; its decision is due in another phase.
                     continue
@@ -300,7 +318,9 @@ class IssueDecisions:
                     continue
                 problems.append(f"課題 {key} の作業 ID または判定工程が変わった。適用先を確認する")
             timing = row.get("判定時点") or ("完了前" if key in gate.linked_issues else "")
-            if timing == "完了前" and not finish:
+            if gate.decision_deadlines.get(key) == "着手前":
+                timing = "着手前"
+            if timing == "完了前" and not finish and key not in obligations:
                 continue
             versions[key] = self.version(row, DECISION_FIELDS)
             if timing not in {"着手前", "完了前"}:
@@ -315,7 +335,7 @@ class IssueDecisions:
                 problems.append(f"課題 {key} 対応待ち。記録済みの決定を反映先に適用して証跡を確認する")
             elif state == "完了":
                 if key not in self.verified:
-                    self.verified[key] = completion_problems(self.root, row)
+                    self.verified[key] = completion_problems(self.root, row, decision_event=self.decision_events.get(key))
                 problems.extend(self.verified[key])
             else:
                 problems.append(f"課題 {key} の状態を確認する。{state}")
@@ -338,9 +358,9 @@ class IssueDecisions:
                 problems.append(f"画面試作の課題 {key} に利用者の回答・決定と根拠を記録する")
         return versions, problems
 
-    def recorded_problems(self, phase: str, gate: Gate) -> list[str]:
+    def recorded_problems(self, phase: str, gate: Gate, obligations=()) -> list[str]:
         at_finish = gate.status in {"通過", "保留"} and not gate.restart_required
-        current, problems = self.check(phase, gate, finish=at_finish)
+        current, problems = self.check(phase, gate, finish=at_finish, obligations=obligations)
         if gate.status == "通過":
             problems.extend(changed_decisions(gate.finish_decisions, current, "finish"))
         elif not gate.restart_required:
@@ -408,19 +428,65 @@ def changed_defect_decisions(root: Path, checks: dict) -> list[str]:
     return problems
 
 
-def review_problems(root: Path, phase: str, gate: Gate, decisions: IssueDecisions, gates: dict[str, Gate]) -> list[str]:
+def required_decisions(root, phase, gate, gates, decisions, inputs, documents, *, point, evidence=(), unresolved=None):
+    """Select only this work's inputs, passed upstream documents and submitted artifacts."""
+    sources = dict.fromkeys([*gate.obligation_inputs, *inputs], "")
+    # A named input is authoritative regardless of its directory. Test payloads supplied only
+    # as execution evidence are observations, not new project decisions.
+    retained = []
+    for earlier in gate.scope[:gate.scope.index(phase)]:
+        prior = gates.get(earlier)
+        if prior and prior.status == "通過":
+            for path in prior.inputs:
+                sources.setdefault(path, "")
+            sources.update(dict.fromkeys(prior.documents, earlier))
+            retained.extend(prior.obligations)
+    supplemental_text = set()
+    for name in evidence:
+        path = Path(name)
+        if name in sources or name in documents or any(part.casefold() in {"fixtures", "testdata", "test-evidence", "logs"}
+                                                        for part in path.parts):
+            continue
+        if path.suffix.casefold() in {".txt", ".text", ".rst"}:
+            supplemental_text.add(name)
+        else:
+            sources[name] = ""
+    references, missing = phase_obligations.referenced_inputs(root, [*sources, *documents])
+    for path in references:
+        sources.setdefault(path, "")
+    supplemental_text.difference_update(sources)
+    sources.update(dict.fromkeys(supplemental_text, ""))
+    due, problems, declarations = phase_obligations.review(
+        root, phase, gate.mode, decisions.work_id, sources, documents, decisions.by_id,
+        scope=gate.scope, retained=[*retained, *gate.obligations], point=point, unresolved=unresolved,
+        incidental_text=supplemental_text)
+    return due, [*missing, *problems], declarations, references
+
+
+def review_problems(root: Path, phase: str, gate: Gate, decisions: IssueDecisions, gates: dict[str, Gate],
+                    *, unresolved=None) -> list[str]:
     import change_control
-    problems = decisions.recorded_problems(phase, gate)
+    reviewing = gate.status in {"通過", "保留"} and not gate.restart_required
+    decision_sources = gate.decision_review_sources
+    if decision_sources is None:
+        # Older change records combine release artifacts and manually supplied evidence.
+        decision_sources = [] if gate.change_plan is not None else gate.evidence
+    due, problems, _, _ = required_decisions(root, phase, gate, gates, decisions, gate.inputs,
+                                             gate.documents if reviewing else (), point="finish" if reviewing else "start",
+                                             evidence=decision_sources if reviewing else (), unresolved=unresolved)
+    problems.extend(decisions.recorded_problems(phase, gate, due))
     problems.extend(change_control.snapshot_problems(root, decisions.work_id, phase, gate, change_control.registered(gates)))
     problems.extend(readiness.snapshot_problems(root, decisions.work_id, phase, gate))
     problems.extend(changed_defect_decisions(root, gate.defect_checks))
-    problems.extend(changed_files(root, gate.inputs, gate.design_inputs or {}, gate.documents, gate.evidence))
+    problems.extend(changed_files(root, gate.inputs, gate.obligation_evidence, gate.design_inputs or {}, gate.documents,
+                                  gate.evidence))
     if phase == "release" and gate.status == "通過" and not gate.publication:
         problems.append("旧記録の工程判定は通過。現在のリリース書で finish を実行し、公開可否を再確認する")
     return problems
 
 
-def inspect_work(root: Path, work_id: str, current: list[dict], history: list[dict]) -> tuple[tuple[str, str] | None, set[str]]:
+def inspect_work(root: Path, work_id: str, current: list[dict], history: list[dict], *,
+                 unresolved=None) -> tuple[tuple[str, str] | None, set[str]]:
     """Return the earliest unfinished gate and the linked issues, with no writes or external tools."""
     path = root / DATABASE
     if not path.is_file():
@@ -444,7 +510,8 @@ def inspect_work(root: Path, work_id: str, current: list[dict], history: list[di
             gate = gates.get(phase)
             if gate is None:
                 return (phase, "未着手"), linked
-            if gate.restart_required or review_problems(root, phase, gate, decisions, gates):
+            problems = review_problems(root, phase, gate, decisions, gates, unresolved=unresolved)
+            if gate.restart_required or problems:
                 return (phase, "保留"), linked
             if gate.status != "通過":
                 return (phase, gate.status), linked

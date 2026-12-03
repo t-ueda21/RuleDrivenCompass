@@ -38,9 +38,8 @@ class IssueGateTests(unittest.TestCase):
         self.compass = self.project / ".compass"
         self.log = self.compass / "records/issue-log.md"
         self.rows = {}
-        self.proof = self.project / "照合.txt"
-        self.proof.write_text("R-12 / AC-12 は前日まで無料。D-07 は予約枠の一意制約。", encoding="utf-8")
         self.requirements = self.document(REQUIREMENTS)
+        self.proof = self.requirements
         self.design = self.document(DESIGN)
 
     def document(self, phase):
@@ -54,8 +53,8 @@ class IssueGateTests(unittest.TestCase):
         output = [sections[0]]
         examples = {
             "要求の情報源（必須）": ["店舗責任者", "店舗予約の仕様 v1 の取消料金", "R-12", "該当なし（仕様書に記載）"],
-            "要件一覧（必須）": ["R-12", "機能", "予約取消時の料金を表示", "店舗責任者", "AC-12"],
-            "受け入れ条件（本番必須）": ["AC-12", "R-12", "前日の予約", "予約を取り消す", "無料"],
+            "要件一覧（必須）": ["R-12", "機能", "予約取消は前日まで無料。料金を表示する。", "店舗責任者", "AC-12"],
+            "受け入れ条件（本番必須）": ["AC-12", "R-12", "前日の予約", "予約を取り消す", "予約取消は前日まで無料。料金表示は0円。"],
             "部品仕様（必須）": ["D-07", "予約の登録", "B-03", "同じ予約枠の二重登録を防ぐ"],
         }
         for title, body in zip(sections[1::2], sections[2::2]):
@@ -93,10 +92,11 @@ class IssueGateTests(unittest.TestCase):
         return row
 
     def complete(self, row, target="R-12 / AC-12", decision="予約取消は前日まで無料", basis="店舗規程のレビュー"):
+        source = self.design if target == "D-07" else self.proof
         row.update({
             "状態": "完了", "回答・決定日": "2026-11-21", "回答・決定内容": decision,
-            "判断根拠・参照先": basis, "反映先": target, "反映確認・証跡": self.proof.name,
-            "確認版": json.dumps({self.proof.name: hashlib.sha256(self.proof.read_bytes()).hexdigest()}, ensure_ascii=False),
+            "判断根拠・参照先": basis, "反映先": target, "反映確認・証跡": source.name,
+            "確認版": json.dumps({source.name: hashlib.sha256(source.read_bytes()).hexdigest()}, ensure_ascii=False),
         })
         self.write_ledger()
 
@@ -152,7 +152,7 @@ class IssueGateTests(unittest.TestCase):
         self.finish()
         self.start(DESIGN)
         self.assertIn("Q-022", self.finish(DESIGN, expected=1))
-        self.complete(design, "D-07", "予約枠に一意制約を適用", "同時登録時に重複を防ぐ設計レビュー")
+        self.complete(design, "D-07", "備品IDと受取枠の組を一意にする", "同時登録時に重複を防ぐ設計レビュー")
         self.finish(DESIGN)
         self.start("implementation", "--no-external")
         status = self.gate("status")
@@ -176,6 +176,9 @@ class IssueGateTests(unittest.TestCase):
         first["回答・決定内容"] = "予約取消は当日も無料"
         self.write_ledger()
         self.assertIn("Q-021", self.start(DESIGN, expected=1))
+        self.assertIn("Q-021", self.finish(expected=1))
+        self.proof.write_text(self.proof.read_text(encoding="utf-8").replace("前日まで無料", "当日も無料"), encoding="utf-8")
+        self.complete(first, decision="予約取消は当日も無料")
         self.finish()
         self.assertIn(f"{DESIGN} 保留", self.gate("status"))
         self.start(DESIGN)
@@ -185,10 +188,12 @@ class IssueGateTests(unittest.TestCase):
         self.complete(row)
         self.start()
         self.finish()
+        original = self.proof.read_bytes()
         self.proof.write_text("改訂中", encoding="utf-8")
         self.assertIn(self.proof.name, self.gate("status"))
         self.assertIn("Q-021", self.start(DESIGN, expected=1))
         self.assertIn("Q-021", self.finish(expected=1))
+        self.proof.write_bytes(original)
         self.complete(row)
         self.finish()
         self.log.unlink()
@@ -251,7 +256,7 @@ class IssueGateTests(unittest.TestCase):
         event("register", {"確認事項": "取消時の料金", "作業 ID": "booking", "発生フェーズ": REQUIREMENTS,
                            "判定工程": REQUIREMENTS, "判定時点": "完了前", "判断区分": "顧客判断",
                            "決定責任者": "店舗責任者"})
-        answer = {"確認先": "店舗責任者", "回答・決定内容": "前日まで無料", "判断根拠・参照先": "店舗規程"}
+        answer = {"確認先": "店舗責任者", "回答・決定内容": "予約取消は前日まで無料", "判断根拠・参照先": "店舗規程"}
         applied = {"反映先": "R-12 / AC-12", "反映確認・証跡": "要件一覧と受け入れ条件を照合"}
         event("decide", answer, "--answer-quote", "前日まで無料です")
         event("reflect", applied, "--evidence", self.requirements.name)
