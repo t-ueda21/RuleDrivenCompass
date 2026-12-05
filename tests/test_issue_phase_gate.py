@@ -52,13 +52,23 @@ class IssueGateTests(unittest.TestCase):
         sections = re.split(r"^## (.+)$", template, flags=re.MULTILINE)
         output = [sections[0]]
         examples = {
-            "要求の情報源（必須）": ["店舗責任者", "店舗予約の仕様 v1 の取消料金", "R-12", "該当なし（仕様書に記載）"],
-            "要件一覧（必須）": ["R-12", "機能", "予約取消は前日まで無料。料金を表示する。", "店舗責任者", "AC-12"],
-            "受け入れ条件（本番必須）": ["AC-12", "R-12", "前日の予約", "予約を取り消す", "予約取消は前日まで無料。料金表示は0円。"],
+            "要求の情報源（必須）": ["REQ-12", "店舗責任者", "店舗予約の仕様 v1 の取消料金", "FR-12", "該当なし（仕様書に記載）"],
+            "全体構成（必須）": ["予約管理", "予約の取消と料金を管理する。", "対象は予約管理のみ。", "－"],
+            "機能要件（必須）": ["FR-12", "予約管理", "取消料金", "予約取消は前日まで無料。料金を表示する。", "REQ-12", "AC-12", "－"],
+            "受け入れ条件（本番必須）": ["AC-12", "前日の取消料金", "前日の予約", "予約を取り消す", "予約取消は前日まで無料。料金表示は0円。", "FR-12", "－"],
             "部品仕様（必須）": ["D-07", "予約の登録", "B-03", "同じ予約枠の二重登録を防ぐ"],
         }
         for title, body in zip(sections[1::2], sections[2::2]):
             output.extend(["## " + title, ""])
+            if title == "概要（必須）":
+                output.extend([
+                    "### 背景・課題", "", "現在の案内では取消料金を確認できない。", "",
+                    "### 目的", "", "予約取消時に発生する料金を明確にする。", "",
+                    "### 利用者・役割", "", "予約者と店舗担当者。", "",
+                    "### 対象範囲", "", "| 区分 | 内容 |", "| --- | --- |",
+                    "| 対象範囲 | 取消の受付と料金の表示。 |", "| 対象範囲外 | 予約代金の決済。 |", "",
+                ])
+                continue
             if title.endswith(("（補足）", "（試作必須）")):
                 output.extend(["対象外（店舗予約の本番仕様で今回使用しない）", ""])
                 continue
@@ -91,7 +101,7 @@ class IssueGateTests(unittest.TestCase):
         self.write_ledger()
         return row
 
-    def complete(self, row, target="R-12 / AC-12", decision="予約取消は前日まで無料", basis="店舗規程のレビュー"):
+    def complete(self, row, target="FR-12 / AC-12", decision="予約取消は前日まで無料", basis="店舗規程のレビュー"):
         source = self.design if target == "D-07" else self.proof
         row.update({
             "状態": "完了", "回答・決定日": "2026-11-21", "回答・決定内容": decision,
@@ -257,7 +267,7 @@ class IssueGateTests(unittest.TestCase):
                            "判定工程": REQUIREMENTS, "判定時点": "完了前", "判断区分": "顧客判断",
                            "決定責任者": "店舗責任者"})
         answer = {"確認先": "店舗責任者", "回答・決定内容": "予約取消は前日まで無料", "判断根拠・参照先": "店舗規程"}
-        applied = {"反映先": "R-12 / AC-12", "反映確認・証跡": "要件一覧と受け入れ条件を照合"}
+        applied = {"反映先": "FR-12 / AC-12", "反映確認・証跡": "機能要件と受け入れ条件を照合"}
         event("decide", answer, "--answer-quote", "前日まで無料です")
         event("reflect", applied, "--evidence", self.requirements.name)
         self.start()

@@ -30,8 +30,8 @@ PRIVATE_VALUE = re.compile(r"[\w.+%-]+@[\w.-]+|://[^/\s]+@|\bbearer\s+\S+|-----B
 DATABASE = Path(".compass/records/phase-gates.sqlite3")
 MARKER = "RDC-EXTERNAL "
 REFERENCE_SECTIONS = {
-    "investigation": ("制約・依存・対応判断（補足）", "未確認事項（補足）"),
-    "requirements-definition": ("データ・権限・外部連携の要求（補足）", "未確定事項と依存関係（補足）",
+    "investigation": ("調査結果（必須）", "制約・依存・対応判断（補足）", "未確認事項（補足）"),
+    "requirements-definition": ("要件一覧（必須）", "データ・権限・外部連携の要求（補足）", "未確定事項と依存関係（補足）",
                                 "受け入れ条件（本番必須）", "仮説と成功条件（試作必須）"),
     "implementation": ("設計・依存関係・設定の変更（補足）", "検証記録（必須）"),
 }

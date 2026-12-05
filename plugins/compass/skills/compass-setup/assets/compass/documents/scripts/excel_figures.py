@@ -239,18 +239,42 @@ def figures_for(owner: Path, node, caption: str = "", *, declared: str | None = 
             yield FigureBlock(label, asset.content, key=("image", asset.path))
 
 
-def place_image(sheet, row: int, block: FigureBlock) -> int:
+def place_image(sheet, row: int, block: FigureBlock, *, frame_columns: int = 0, frame_color: str = "0072BC") -> int:
     from openpyxl.drawing.image import Image
 
     image = Image(BytesIO(block.data))
     image.width, image.height = block.display_size
-    sheet.add_image(image, f"A{row}")
-    remaining = max(15, ceil(image.height * .75) + 6)
+    first_row = row
+    inset = 12 if frame_columns else 0
+    if inset:
+        from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
+        from openpyxl.drawing.xdr import XDRPositiveSize2D
+        from openpyxl.utils.units import pixels_to_EMU
+
+        origin = AnchorMarker(col=0, row=row - 1, colOff=pixels_to_EMU(inset), rowOff=pixels_to_EMU(inset))
+        size = XDRPositiveSize2D(cx=pixels_to_EMU(image.width), cy=pixels_to_EMU(image.height))
+        sheet.add_image(image, OneCellAnchor(_from=origin, ext=size))
+    else:
+        sheet.add_image(image, f"A{row}")
+    remaining = max(15, ceil((image.height + 2 * inset) * .75) + 6)
     while remaining > 0:
         height = min(360, remaining)
         sheet.row_dimensions[row].height = height
         remaining -= height
         row += 1
+    if frame_columns:
+        from openpyxl.styles import Border, Side
+
+        edge = Side(style="medium", color=frame_color)
+        for line in range(first_row, row):
+            for col in range(1, frame_columns + 1):
+                if line in {first_row, row - 1} or col in {1, frame_columns}:
+                    sheet.cell(line, col).border = Border(
+                        left=edge if col == 1 else None,
+                        right=edge if col == frame_columns else None,
+                        top=edge if line == first_row else None,
+                        bottom=edge if line == row - 1 else None,
+                    )
     return row + 1
 
 

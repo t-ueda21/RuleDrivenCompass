@@ -51,11 +51,35 @@ LEGACY_RUN_COLUMNS = (*RUN_IDENTITY, "試行時の入力・手順・期待結果
 REQUIREMENT_SECTION = "要件との対応（必須）"
 REQUEST_SOURCES = "要求の情報源（必須）"
 ADOPTED_REQUIREMENTS = "要件一覧（必須）"
+REQUIREMENTS_OVERVIEW = "概要（必須）"
+REQUIREMENTS_STRUCTURE = "全体構成（必須）"
+FUNCTIONAL_REQUIREMENTS = "機能要件（必須）"
+NONFUNCTIONAL_REQUIREMENTS = "非機能要件（補足）"
+ACCEPTANCE_SECTION = "受け入れ条件（本番必須）"
+REQUIREMENT_SECTIONS = (FUNCTIONAL_REQUIREMENTS, NONFUNCTIONAL_REQUIREMENTS)
+NONFUNCTIONAL_VIEWPOINTS = (
+    "可用性", "性能・拡張性", "運用・保守性", "移行性", "セキュリティ", "システム環境・エコロジー",
+)
+NONFUNCTIONAL_REQUIREMENT_COLUMNS = ["要件ID", "観点", "要件", "要件内容", "根拠・関連ID", "受入条件", "備考"]
+REQUIREMENT_ACCEPTANCE_COLUMNS = ["受入条件ID", "項目名", "前提", "手順", "合格基準", "対応ID", "備考"]
+PREVIOUS_REQUIREMENT_ACCEPTANCE_COLUMNS = ["受入条件ID", "項目名", "対応要件ID", "前提", "手順", "合格基準", "備考"]
+COMPACT_REQUIREMENT_COLUMNS = [
+    "要件 ID・項目名", "適用条件", "達成する振る舞い・品質", "採用理由・要求元", "判定条件の参照先",
+]
+LEGACY_ACCEPTANCE_COLUMNS = ["条件 ID・項目名", "要件 ID・項目名", "前提", "操作・入力", "期待結果・合格基準"]
+SPLIT_REQUIREMENT_COLUMNS = ["要件 ID", "項目名", *COMPACT_REQUIREMENT_COLUMNS[1:]]
+SPLIT_ACCEPTANCE_COLUMNS = ["条件 ID", "項目名", "対応要件 ID", *LEGACY_ACCEPTANCE_COLUMNS[2:]]
+COMPACT_REVISION_COLUMNS = ["版", "日付", "担当", "変更箇所", "変更内容"]
 LEGACY_USE_CASE_HEADERS = ("ユースケース・要件 ID", "アクター・開始条件", "前提・基本フロー",
                            "代替・例外フロー", "事後条件", "ユースケース図・参照先")
 SOURCE_TARGETS = "関連する要件 ID・項目名"
 PENDING_REQUEST = {"保留", "未確定", "確認待ち"}
 ISSUE_REFERENCE = re.compile(r"(?<![A-Za-z0-9_.-])Q-[0-9]{3,}(?![A-Za-z0-9_.-])")
+INVESTIGATION_OVERVIEW = "調査概要（必須）"
+INVESTIGATION_RESULTS = "調査結果（必須）"
+INVESTIGATION_COLUMNS = ["項番", "ID", "課題", "課題詳細", "調査結果", "参照先"]
+LEGACY_INVESTIGATION_COLUMNS = [*INVESTIGATION_COLUMNS[:-1], "情報源"]
+INVESTIGATION_COVER = ("版", "日付", "担当者")
 CONTRACT_SECTION = "要素間の契約（補足）"
 CONTRACT_COLUMN = "契約 ID・項目名（該当時）"
 RELEASE_FIELD = "利用可能な状態かの判定"
@@ -111,7 +135,8 @@ def read_sections(path: Path, *, duplicate_errors: list[str] | None = None) -> d
         elif current is not None:
             if node.type == "table" and title in {
                 RELEASE_CHECKS, RELEASE_DECISION, RELEASE_EXCEPTIONS, CASE_SECTION, RUN_SECTION,
-                REQUEST_SOURCES, ADOPTED_REQUIREMENTS,
+                REQUEST_SOURCES, ADOPTED_REQUIREMENTS, INVESTIGATION_RESULTS, ACCEPTANCE_SECTION,
+                *REQUIREMENT_SECTIONS,
             }:
                 # The parser pads short rows and drops extra cells, hiding shifted values.
                 start, end = node.map
@@ -120,18 +145,49 @@ def read_sections(path: Path, *, duplicate_errors: list[str] | None = None) -> d
     return sections
 
 
-def table_rows(table: SyntaxTreeNode) -> list[list[str]]:
+def current_requirement_table(rows: list[list[str]]) -> list[list[str]]:
+    """Accept the previous split-table layout without changing its associations."""
+    columns, *data = rows
+    if columns == PREVIOUS_REQUIREMENT_ACCEPTANCE_COLUMNS:
+        return [REQUIREMENT_ACCEPTANCE_COLUMNS, *[
+            [*row[:2], *row[3:6], row[2], row[6]] if len(row) == len(columns) else row for row in data
+        ]]
+    if columns == [*REQUIREMENT_ACCEPTANCE_COLUMNS[:5], "対応要件ID", "備考"]:
+        return [REQUIREMENT_ACCEPTANCE_COLUMNS, *data]
+    if (len(columns) == 7 and columns[:2] in (["要件ID", "機能"], ["要件ID", "観点"])
+            and columns[4] in {"根拠・関連要求ID", "根拠・要求ID"}):
+        return [[*columns[:4], "根拠・関連ID", *columns[5:]], *data]
+    return rows
+
+
+def table_rows(table: SyntaxTreeNode, *, split_ids: bool = False) -> list[list[str]]:
     rows = [
         [node_text(cell) for cell in row.children]
         for group in table.children
         for row in group.children
     ]
-    return [rows[0], *table.meta.get("source_rows", rows[1:])]
+    columns, data = rows[0], table.meta.get("source_rows", rows[1:])
+    # Existing test and requirement matching uses the stable combined key.
+    if not split_ids and columns in (SPLIT_REQUIREMENT_COLUMNS, SPLIT_ACCEPTANCE_COLUMNS):
+        headers = COMPACT_REQUIREMENT_COLUMNS if columns == SPLIT_REQUIREMENT_COLUMNS else LEGACY_ACCEPTANCE_COLUMNS
+        return [headers, *[[" ".join(filter(None, row[:2])), *row[2:]] if len(row) >= 2 else row for row in data]]
+    columns, *data = current_requirement_table([columns, *data])
+    if not split_ids and columns == REQUIREMENT_ACCEPTANCE_COLUMNS:
+        return [[*LEGACY_ACCEPTANCE_COLUMNS, "備考"], *[
+            [" ".join(filter(None, row[:2])), row[5], *row[2:5], row[6]] if len(row) == len(columns) else row
+            for row in data
+        ]]
+    return [columns, *data]
 
 
 def section_rows(
     sections: dict[str, list[SyntaxTreeNode]], title: str, *, all_tables: bool = False
 ) -> list[dict[str, str]]:
+    if title == ADOPTED_REQUIREMENTS and title not in sections and any(name in sections for name in REQUIREMENT_SECTIONS):
+        return [
+            {**row, "要件 ID・項目名": f"{row.get('要件ID', '')} {row.get('要件', '')}".strip()}
+            for name in REQUIREMENT_SECTIONS for row in section_rows(sections, name)
+        ]
     records = []
     for node in sections.get(title, []):
         if node.type == "table":
@@ -204,9 +260,20 @@ def issue_references(phase: str, documents: list[dict[str, list[SyntaxTreeNode]]
     section, column = fields[phase]
     tickets = set()
     for document in documents:
+        if phase == "investigation" and INVESTIGATION_RESULTS in document:
+            for row in section_rows(document, INVESTIGATION_RESULTS):
+                tickets.update(ISSUE_REFERENCE.findall(visible_text(row.get("ID", ""))))
+            continue
         for row in section_rows(document, section, all_tables=True):
             label = visible_text(row.get(column, ""))
             tickets.update(ISSUE_REFERENCE.findall(label))
+        if phase == "requirements-definition" and any(name in document for name in REQUIREMENT_SECTIONS):
+            for name in (*REQUIREMENT_SECTIONS, ACCEPTANCE_SECTION):
+                for row in section_rows(document, name):
+                    tickets.update(ISSUE_REFERENCE.findall(visible_text(row.get("備考", ""))))
+            for _, _, status, decision in original_requests(document):
+                if status in PENDING_REQUEST:
+                    tickets.update(ISSUE_REFERENCE.findall(decision))
     return tickets
 
 
@@ -412,8 +479,9 @@ def check_section(
     mode: str | None,
     *,
     required_only: bool = False,
+    split_ids: bool = False,
 ) -> list[str]:
-    tables = [table_rows(node) for node in nodes if node.type == "table"]
+    tables = [table_rows(node, split_ids=split_ids) for node in nodes if node.type == "table"]
     fixed = {row[0] for row in expected[1:] if row[0]}
     has_data = any(recorded_rows(table[1:], fixed) for table in tables)
     statuses = [
@@ -731,13 +799,129 @@ def check_design_artifacts(phase: str, source: Path, sections) -> tuple[list[str
     return problems, files
 
 
+def inspect_compact_investigation(sections: dict[str, list[SyntaxTreeNode]]) -> DocumentInspection:
+    errors = []
+    metadata = {row.get("記録項目"): row.get("内容", "")
+                for row in section_rows(sections, "文書管理（必須）")}
+    for label in INVESTIGATION_COVER:
+        if error := cell_error(metadata.get(label, ""), required=True):
+            errors.append(f"文書管理 — {label}：{error}")
+    if metadata.get("日付"):
+        try:
+            iso_date(metadata["日付"])
+        except ValueError:
+            errors.append("文書管理 — 日付を YYYY/MM/DD で記録する")
+    purpose = sections.get(INVESTIGATION_OVERVIEW, [])
+    has_purpose = any(node.type == "paragraph" and node_text(node).strip() for node in purpose)
+    if not has_purpose:
+        has_purpose = any(
+            recorded_subheadings(nodes) & {"調査目的", "背景と目的"}
+            for title, nodes in sections.items() if title == INVESTIGATION_RESULTS or title.isdecimal()
+        )
+    if not has_purpose:
+        errors.append("調査目的 — 目的と対象範囲を文章で記録する")
+    tables = [node for node in sections[INVESTIGATION_RESULTS] if node.type == "table"]
+    if len(tables) != 1:
+        errors.append("調査結果 — 結果と根拠を1つの表に記録する")
+    else:
+        headers, *rows = table_rows(tables[0])
+        if headers not in (INVESTIGATION_COLUMNS, LEGACY_INVESTIGATION_COLUMNS) or not rows:
+            errors.append("調査結果 — 6列の見出しと結果を記録する")
+        else:
+            numbers = set()
+            ids = set()
+            for index, row in enumerate(rows, 1):
+                if len(row) != len(headers):
+                    errors.append(f"調査結果 — {index}行目の列数を確認する")
+                    continue
+                number, item = row[:2]
+                if not re.fullmatch(r"[0-9]+", number) or int(number) in numbers:
+                    errors.append(f"調査結果 — {index}行目の項番を確認する")
+                else:
+                    numbers.add(int(number))
+                if item in ids:
+                    errors.append(f"調査結果 — IDが重複している。{item}")
+                ids.add(item)
+                for label, value in zip(headers[1:], row[1:]):
+                    deferred_question = label == "調査結果" and ISSUE_REFERENCE.fullmatch(item) is not None
+                    if error := cell_error(visible_text(value), required=not deferred_question):
+                        errors.append(f"調査結果 — {index}行目 {label}：{error}")
+    return DocumentInspection(sections, 3, errors, errors.copy(), {})
+
+
+def recorded_subheadings(nodes: list[SyntaxTreeNode]) -> set[str]:
+    completed = set()
+    heading = ""
+    for node in nodes:
+        if node.type == "heading":
+            heading = node_text(node)
+        elif heading and node.type in {"paragraph", "bullet_list"}:
+            if not cell_error(visible_text(node_text(node)), required=True):
+                completed.add(heading)
+    return completed
+
+
+def check_requirements_scope(nodes: list[SyntaxTreeNode]) -> list[str]:
+    required = {"利用者", "対象範囲", "対象外と検証環境"}
+    separate_purposes = {"プロジェクトの背景と目的", "今回の要件の背景と目的"}
+    headings = {node_text(node) for node in nodes if node.type == "heading"}
+    required |= separate_purposes if separate_purposes & headings else {"背景と目的"}
+    return [f"「{label}」の内容を記録する" for label in sorted(required - recorded_subheadings(nodes))]
+
+
+def check_requirement_ids(sections, mode) -> list[str]:
+    errors = []
+    functions = {visible_text(row.get("機能", "")).strip() for row in section_rows(sections, REQUIREMENTS_STRUCTURE)}
+    requirements = set()
+    for section, prefix in zip(REQUIREMENT_SECTIONS, ("FR", "NFR")):
+        for row in section_rows(sections, section):
+            key = visible_text(row.get("要件ID", "")).strip()
+            if not re.fullmatch(rf"{prefix}-[0-9]{{2,}}", key):
+                errors.append(f"{section} — {key} の要件IDは {prefix}-01 形式で記録する")
+            requirements.add(key)
+            if section == FUNCTIONAL_REQUIREMENTS and visible_text(row.get("機能", "")).strip() not in functions:
+                errors.append(f"{section} — {key} の機能名を「全体構成」と一致させる")
+            if section == NONFUNCTIONAL_REQUIREMENTS and visible_text(row.get("観点", "")).strip() not in NONFUNCTIONAL_VIEWPOINTS:
+                errors.append(f"{section} — {key} の観点をテンプレートの6分類から選択する")
+    source_ids = set()
+    for row in section_rows(sections, REQUEST_SOURCES):
+        key = visible_text(row.get("要求ID", "")).strip()
+        if not re.fullmatch(r"REQ-[0-9]{2,}", key) or key in source_ids:
+            errors.append(f"{REQUEST_SOURCES} — {row.get('要求元・資料', '')} の要求IDは REQ-01 形式で一意に記録する")
+        source_ids.add(key)
+    if mode == "production":
+        seen = set()
+        for row in section_rows(sections, ACCEPTANCE_SECTION):
+            key = item_id(row.get("条件 ID・項目名", ""))
+            if not re.fullmatch(r"AC-[0-9]{2,}", key) or key in seen:
+                errors.append(f"{ACCEPTANCE_SECTION} — {key} の受入条件IDは AC-01 形式で一意に記録する")
+            seen.add(key)
+            target = item_id(row.get("要件 ID・項目名", ""))
+            if target not in requirements:
+                errors.append(f"{ACCEPTANCE_SECTION} — {key} の対応要件ID {target} が要件一覧にない")
+    return errors
+
+
 def inspect_document(phase: str, document: Path, mode: str | None) -> DocumentInspection:
-    expected = read_sections(PHASE_DIR / phase / "references" / "template.md")
+    # The schema for previously authored forms is also the basis for checking their compact equivalents.
+    template = "legacy-template.md" if phase in {"investigation", "requirements-definition"} else "template.md"
     # A malformed release record can still contain an explicit NO-GO decision.
     duplicates: list[str] = []
     actual = read_sections(document, duplicate_errors=duplicates if phase == "release" else None)
+    structured_requirements = phase == "requirements-definition" and ADOPTED_REQUIREMENTS not in actual and (
+        REQUIREMENTS_OVERVIEW in actual or any(name in actual for name in REQUIREMENT_SECTIONS)
+    )
+    if structured_requirements:
+        template = "template.md"
+    expected = read_sections(PHASE_DIR / phase / "references" / template)
+    if phase == "investigation" and INVESTIGATION_RESULTS in actual:
+        return inspect_compact_investigation(actual)
     if phase == "release" and RELEASE_EXCEPTIONS not in actual:
         expected.pop(RELEASE_EXCEPTIONS, None)
+    compact_requirements = phase == "requirements-definition" and any(
+        node.type == "table" and table_rows(node)[0] == COMPACT_REQUIREMENT_COLUMNS
+        for node in actual.get(ADOPTED_REQUIREMENTS, [])
+    )
     if not expected:
         raise ValueError("テンプレートの工程見出しがない")
     messages = list(duplicates)
@@ -758,18 +942,43 @@ def inspect_document(phase: str, document: Path, mode: str | None) -> DocumentIn
             raise ValueError("本番・試作の切り替えがある工程には --mode を指定する")
         required = category != "補足" and (expected_mode is None or mode == expected_mode)
         if title not in actual:
+            if (compact_requirements or structured_requirements) and (category == "補足" or expected_mode and not required):
+                continue
             message = f"{title} — 見出しと記録がない"
             messages.append(message)
             if required:
                 blocking.append(message)
             continue
-        rows = table_rows(tables[0])
-        errors = check_section(rows, actual[title], category, mode)
+        rows = table_rows(tables[0], split_ids=structured_requirements)
+        if structured_requirements and title == REQUIREMENTS_OVERVIEW:
+            missing = {"背景・課題", "目的", "利用者・役割"} - recorded_subheadings(actual[title])
+            errors = [f"{title} — 「{name}」の内容を記録する" for name in sorted(missing)]
+            messages.extend(errors)
+            blocking.extend(errors)
+        if compact_requirements:
+            if title == ADOPTED_REQUIREMENTS:
+                rows = [COMPACT_REQUIREMENT_COLUMNS, *rows[1:]]
+            elif title == "文書管理（必須）" and any(
+                row.get("記録項目") in INVESTIGATION_COVER for row in section_rows(actual, title)
+            ):
+                rows = [["記録項目", "内容"], *[[field, ""] for field in INVESTIGATION_COVER]]
+            elif title == "目的・利用者・範囲（必須）":
+                if not any(node.type == "table" for node in actual[title]):
+                    errors = [f"{title} — {message}" for message in check_requirements_scope(actual[title])]
+                    messages.extend(errors)
+                    blocking.extend(errors)
+                    continue
+                present = {row.get("記録項目") for row in section_rows(actual, title)}
+                rows = [rows[0], *(r for r in rows[1:] if not r[0].endswith("（該当時）") or r[0] in present)]
+            elif title == "変更・レビュー履歴（補足）":
+                rows = [COMPACT_REVISION_COLUMNS, [""] * len(COMPACT_REVISION_COLUMNS)]
+        errors = check_section(rows, actual[title], category, mode, split_ids=structured_requirements)
         messages.extend(f"{title} — {error}" for error in errors)
         if required:
             blocking.extend(
                 f"{title} — {error}"
-                for error in check_section(rows, actual[title], category, mode, required_only=True)
+                for error in check_section(rows, actual[title], category, mode, required_only=True,
+                                           split_ids=structured_requirements)
             )
     if CASE_SECTION in expected:
         cases = section_rows(actual, CASE_SECTION)
@@ -781,6 +990,25 @@ def inspect_document(phase: str, document: Path, mode: str | None) -> DocumentIn
     design_evidence = {}
     if phase == "requirements-definition":
         errors = check_requirement_sources(actual)
+        if structured_requirements:
+            errors.extend(check_requirement_ids(actual, mode))
+        for section in (ADOPTED_REQUIREMENTS, "受け入れ条件（本番必須）"):
+            for node in actual.get(section, []):
+                if node.type != "table":
+                    continue
+                columns, *data = table_rows(node, split_ids=True)
+                if columns not in (SPLIT_REQUIREMENT_COLUMNS, SPLIT_ACCEPTANCE_COLUMNS):
+                    continue
+                ids = set()
+                for number, row in enumerate(data, 1):
+                    if not any(row) or len(row) != len(columns):
+                        continue
+                    key, name = row[:2]
+                    if key != item_id(key) or cell_error(key, required=True) or cell_error(name, required=True):
+                        errors.append(f"{section} — {number}行目のIDと項目名を別々に記録する")
+                    elif key in ids:
+                        errors.append(f"{section} — IDが重複している。{key}")
+                    ids.add(key)
         messages.extend(errors)
         blocking.extend(errors)
     if phase in {"basic-design", "detailed-design"}:

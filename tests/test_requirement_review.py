@@ -34,7 +34,7 @@ class RequirementReviewTests(InstalledBookingProject):
         records = {SOURCES: sources, REQUIREMENTS: requirements, conditions: condition_rows}
         if handoffs:
             records[HANDOFFS] = handoffs
-        template = self.root / ".compass/workflow/phase/requirements-definition/references/template.md"
+        template = self.root / ".compass/workflow/phase/requirements-definition/references/legacy-template.md"
         document = ["# 要件定義書"]
         for block in template.read_text(encoding="utf-8").split("\n## ")[1:]:
             title, body = block.split("\n", 1)

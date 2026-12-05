@@ -408,6 +408,7 @@ assert observed == ['read', 'publish'], observed
         template = self.books / "テンプレート_結合試験書.xlsx"
         self.assertIn("実測値1234", workbook_contents(output)[1])
         self.assertNotIn("実測値1234", workbook_contents(template)[1])
+
         issue_template = self.books / "テンプレート_課題管理表.xlsx"
         self.assertEqual(workbook_contents(issue_template)[0], ["タイトル", "変更履歴", "課題一覧"])
         self.assertEqual(worksheet_rows(issue_template, 3)[1:], [ISSUE_HEADERS, [""] * 13])
@@ -429,6 +430,108 @@ assert observed == ['read', 'publish'], observed
         self.assertFalse((self.books / "個別.xlsx").exists())
         self.export(self.report, "-o", template, expected=2)
         self.assertNotIn("実測値1234", workbook_contents(template)[1])
+
+    def test_investigation_and_requirements_templates_use_the_agreed_workbooks(self):
+        for phase, document, names, legend in (
+            ("investigation", "調査報告書", ["タイトル", "変更履歴", "調査一覧"], "E＝試験・試算の調査記録"),
+            ("requirements-definition", "要件定義書",
+             ["タイトル", "変更履歴", "概要", "全体構成", "機能要件", "非機能要件", "受入条件"],
+             "凡例: FR＝機能要件、REQ＝要求元、AC＝受け入れ条件"),
+        ):
+            with self.subTest(phase=phase):
+                source = self.root / f".compass/workflow/phase/{phase}/references/template.md"
+                self.export(source)
+                book = self.books / f"テンプレート_{document}.xlsx"
+                sheets, text = workbook_contents(book)
+                self.assertEqual(sheets, names)
+                self.assertIn(legend, text)
+                if phase == "investigation":
+                    self.assertIn("Q＝課題管理表", text)
+                else:
+                    self.assertIn(["機能", "役割", "他の機能との関係", "備考"], worksheet_rows(book, 4))
+                    self.assertIn(["要件ID", "機能", "要件", "要件内容", "根拠・関連ID", "受入条件", "備考"],
+                                  worksheet_rows(book, 5))
+                    self.assertIn(["要件ID", "観点", "要件", "要件内容", "根拠・関連ID", "受入条件", "備考"],
+                                  worksheet_rows(book, 6))
+                    self.assertIn(["受入条件ID", "項目名", "前提", "手順", "合格基準", "対応ID", "備考"],
+                                  worksheet_rows(book, 7))
+                    with ZipFile(book) as package:
+                        title_xml = package.read("xl/worksheets/sheet1.xml")
+                        self.assertIn(b'<row r="12" ht="27"', title_xml)
+                        self.assertIn(b'r="A13"', title_xml)
+                        styles = ElementTree.fromstring(package.read("xl/styles.xml"))
+                        borders = styles.find("{*}borders")
+                        self.assertEqual(len(borders[0]), 0)
+                        formats = styles.find("{*}cellXfs")
+                        functional = ElementTree.fromstring(package.read("xl/worksheets/sheet5.xml"))
+                        self.assertEqual(functional.find(".//{*}sheetView").get("showGridLines"), "0")
+                        for address, expected in (("A1", None), ("A4", "thin"), ("A5", "thin")):
+                            cell = functional.find(f".//{{*}}c[@r='{address}']")
+                            border_id = int(formats[int(cell.get("s", "0"))].get("borderId"))
+                            border = borders[border_id]
+                            for side in ("left", "right", "top", "bottom"):
+                                edge = border.find(f"{{*}}{side}")
+                                self.assertEqual(edge.get("style") if edge is not None else None, expected)
+                        for index in (4, 5, 6, 7):
+                            table = package.read(f"xl/worksheets/sheet{index}.xml")
+                            self.assertIn(b'<autoFilter ref="A4:', table)
+                        xml = package.read("xl/worksheets/sheet6.xml").decode("utf-8")
+                        self.assertIn('sqref="B5:B1048576"', xml)
+                        self.assertIn("可用性,性能・拡張性,運用・保守性,移行性,セキュリティ,システム環境・エコロジー", xml)
+                        self.assertNotIn(b"<dataValidation", package.read("xl/worksheets/sheet5.xml"))
+                self.assertIn(["版", "日付", "担当", "変更箇所", "変更内容"], worksheet_rows(book, 2))
+                with ZipFile(book) as package:
+                    styles = package.read("xl/styles.xml")
+                    self.assertIn(b"0072BC", styles)
+                    self.assertIn(b'Meiryo UI', styles)
+                    for index in range(1, len(sheets) + 1):
+                        xml = package.read(f"xl/worksheets/sheet{index}.xml")
+                        self.assertNotIn(b"<mergeCell", xml)
+                        self.assertNotIn(b"<hyperlink", xml)
+
+    def test_new_requirements_format_exports_proof_of_concept_success_criteria(self):
+        template = self.root / ".compass/workflow/phase/requirements-definition/references/template.md"
+        source = self.root / "試作要件.md"
+        text = template.read_text(encoding="utf-8")
+        marker = "## 仮説と成功条件（試作必須）"
+        before, success = text.split(marker, 1)
+        success = success.replace(
+            "|  |  |  |  |  |  |",
+            "| SC-01 予約照会 | FR-01 | 利用者が予約状態を確認できる | 模擬予約 | 予約を照会する | 予約の状態が表示される |",
+            1,
+        )
+        source.write_text(before + marker + success, encoding="utf-8")
+        self.export(source, "-o", "試作要件.xlsx")
+        sheets, contents = workbook_contents(self.books / "試作要件.xlsx")
+        self.assertEqual(sheets, ["タイトル", "変更履歴", "概要", "全体構成", "機能要件", "非機能要件", "成功条件"])
+        self.assertIn("SC-01 予約照会", contents)
+
+    def test_previous_acceptance_columns_export_in_the_current_order(self):
+        template = self.root / ".compass/workflow/phase/requirements-definition/references/template.md"
+        source = self.root / "以前の受入条件.md"
+        text = template.read_text(encoding="utf-8").replace("# 要件定義書", "# 備品予約アプリ 要件定義書", 1)
+        marker = "## 受け入れ条件（本番必須）"
+        before, after = text.split(marker, 1)
+        after = after.replace(
+            "| 受入条件ID | 項目名 | 前提 | 手順 | 合格基準 | 対応ID | 備考 |",
+            "| 受入条件ID | 項目名 | 対応要件ID | 前提 | 手順 | 合格基準 | 備考 |",
+            1,
+        ).replace(
+            "|  |  |  |  |  |  |  |",
+            "| AC-01 | 予約照会 | FR-01 | 予約済み | 予約を選択 | 状態が表示される | － |",
+            1,
+        )
+        source.write_text(before + marker + after, encoding="utf-8")
+        self.export(source, "-o", "以前の受入条件.xlsx")
+        book = self.books / "以前の受入条件.xlsx"
+        self.assertIn(
+            ["AC-01", "予約照会", "予約済み", "予約を選択", "状態が表示される", "FR-01", "－"],
+            worksheet_rows(book, 7),
+        )
+        with ZipFile(book) as package:
+            title = package.read("xl/worksheets/sheet1.xml")
+            self.assertIn(b'r="A12"', title)
+            self.assertIn("備品予約アプリ".encode(), title)
 
     def test_defect_export_creates_three_independent_books_even_without_observations(self):
         self.export("--defects")

@@ -30,7 +30,7 @@ class ScreenPrototypeGateTests(unittest.TestCase):
 
     def gate_result(self, mode, review_body, *, declared=None, ledger_state="完了"):
         # Other sections are out of scope for this fixture. Provide all required fields.
-        template = self.project / ".compass/workflow/phase/requirements-definition/references/template.md"
+        template = self.project / ".compass/workflow/phase/requirements-definition/references/legacy-template.md"
         document = ["# 要件定義書"]
         if declared is None:
             declared = bool(review_body and review_body.startswith("|"))
