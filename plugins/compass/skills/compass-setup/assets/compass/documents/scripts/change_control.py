@@ -3,11 +3,8 @@
 import hashlib
 import json
 import re
-from contextlib import closing
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote, urlsplit
-from xml.etree.ElementTree import ParseError
-from zipfile import BadZipFile, ZipFile
 
 from gate_snapshot import DATABASE, cell_error, digest
 from issue_log import PHASES, cells
@@ -150,72 +147,17 @@ def compare_plan(plan, version, request, items, *, adding=False):
                 raise ValueError(f"新しい変更対象を編集する前に start で登録する。{name}")
 
 
-def check_deliverables(plan, rows):
-    recorded = {name for entries in rows.values() for name in entries}
-    missing = [f"{name}（生成元 {'、'.join(book['inputs'])}）" for name, book in plan.get("books", {}).items()
-               if name not in recorded]
-    if missing:
-        raise ValueError("関連する納品用 Excel の判定がない。更新・削除、または配布対象外の理由を登録する。"
-                         + "、".join(missing))
-
-
-def legacy_workbooks(root, versions):
-    """Recognize an unsigned standard delivery by the source title, filename, sheet order and cover."""
-    from excel_provenance import MissingWorkbookProvenance, input_record
-    from openpyxl import load_workbook
-    titles = set()
-    phase_dir = Path(__file__).resolve().parents[2] / "workflow/phase"
-    for template in phase_dir.glob("*/references/template.md"):
-        with template.open(encoding="utf-8-sig") as file:
-            titles.add(file.readline().removeprefix("# ").strip())
-    matches = {}
-    for name in versions:
-        source = root / name
-        if source.suffix.lower() not in {".md", ".markdown"} or not source.is_file() or digest(source) != versions[name]:
-            continue
-        try:
-            with source.open(encoding="utf-8-sig") as file:
-                heading = file.readline(1024).strip()
-        except UnicodeError:
-            continue
-        title = heading.removeprefix("# ")
-        if title not in titles or not heading.startswith("# "):
-            continue
-        book = root / "books" / (title + ".xlsx")
-        if not book.is_file() or book.is_symlink():
-            continue
-        try:
-            with ZipFile(book) as package:
-                try:
-                    input_record(package)
-                except MissingWorkbookProvenance:
-                    pass
-                else:
-                    continue
-            with closing(load_workbook(book, read_only=True, data_only=True)) as legacy:
-                if legacy.sheetnames[:2] == ["タイトル", "変更履歴"] and legacy["タイトル"]["A1"].value == title:
-                    matches.setdefault(book, []).append(name)
-        except (OSError, ValueError, KeyError, TypeError, IndexError, SyntaxError, ParseError, BadZipFile):
-            continue
-    return matches
-
-
 def register(root, work, plan):
     version, request, rows, _ = read_record(root, plan["record"], work)
     items = targets(rows)
     compare_plan(plan, version, request, items, adding=True)
     saved = plan.get("targets", {})
-    books = plan.get("books", {}).copy()
     for name, item in items.items():
         if name in saved:
             item["before"] = saved[name]["before"]
             continue
         path = root / name
-        if name in books:
-            if item["action"] == "追加":
-                raise ValueError(f"変更前の配布用 Excel が既に存在した。{name}")
-            item["before"] = books[name]["before"]
-        elif item["action"] == "追加":
+        if item["action"] == "追加":
             if path.exists():
                 raise ValueError(f"追加対象が着手前から存在する。{name}")
             item["before"] = None
@@ -223,20 +165,7 @@ def register(root, work, plan):
             item["before"] = digest(path)
         else:
             raise ValueError(f"更新・削除対象の変更前の現物を確認できない。{name}")
-    # Only RDC workbooks in its standard output directory can identify a derived file automatically.
-    versions = {name: item["before"] for name, item in items.items() if item["before"]}
-    if versions and (root / "books").is_dir():
-        from excel_provenance import matching_workbook_inputs
-        legacy = legacy_workbooks(root, versions)
-        for book in (root / "books").glob("*.xlsx"):
-            if book.name.startswith(("テンプレート_", "~$")) or not book.is_file() or book.is_symlink():
-                continue
-            name = book.relative_to(root).as_posix()
-            if name not in books and (matches := legacy.get(book) or matching_workbook_inputs(book, versions)):
-                books[name] = {"inputs": matches, "before": digest(book)}
-    # Keep identified originals even when a missing workbook row prevents this entry from passing.
-    plan.update(version=version, request=request, targets=items, books=books)
-    check_deliverables(plan, rows)
+    plan.update(version=version, request=request, targets=items)
 
 
 def review_areas(scope, phase):
@@ -255,7 +184,6 @@ def snapshot_problems(root, work, phase, gate, plan):
         if "version" not in plan:
             raise ValueError(f"変更前の版を start で登録する。{plan['record']}")
         compare_plan(plan, version, request, targets(rows))
-        check_deliverables(plan, rows)
         if gate.status != "通過":
             return []
         reviewed = gate.change_review
@@ -291,62 +219,11 @@ def proof_links(root, value):
     return "".join(notes).strip(), links
 
 
-def manual_excel_review(root, name, report, files):
-    from openpyxl import load_workbook
-    review = (root / report).read_text(encoding="utf-8-sig")
-    for path, checksum in files.items():
-        if not re.search(r"(?<![0-9a-f])" + checksum + r"(?![0-9a-f])", review, re.I):
-            raise ValueError(f"Excel の手動照合記録に現行の SHA-256 がない。{path}")
-    location = re.compile(r"(?:'((?:[^'\r\n]|'')+)'|([^\s`'!「」|]+))!\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})")
-    try:
-        book = load_workbook(root / name, read_only=True, data_only=True)
-    except (OSError, KeyError, ValueError, IndexError, TypeError, SyntaxError, ParseError) as error:
-        raise ValueError(f"手動照合する Excel のシートを読み取れない。{error}") from error
-    verified = False
-    with closing(book):
-        for line in review.splitlines():
-            cell = location.search(line)
-            if not cell:
-                continue
-            sheet = (cell[1] or cell[2]).replace("''", "'")
-            observed = line[cell.end():].strip("`：: →、|-")
-            require(observed, f"{cell[0]} の実際の確認結果")
-            if sheet not in book.sheetnames or not getattr(book[sheet][cell[3] + cell[4]], "coordinate", None):
-                raise ValueError(f"照合記録のシート・セルを現行版で確認できない。{cell[0]}")
-            verified = True
-    if not verified:
-        raise ValueError("照合記録に実際のシート名!セル番地と、その箇所で確認した結果を記入する。")
-
-
-def check_excel(root, name, links, evidence):
-    from excel_provenance import MissingWorkbookProvenance, workbook_sources
-    sources = [path for label, path in links if label == "生成元"]
-    reports = [path for label, path in links if label == "照合記録"]
-    originals = [path for label, path in links if label == "原本照合"]
-    if originals:
-        if len(originals) != 1 or sources or reports:
-            raise ValueError("独立した Excel 原本の [原本照合](照合資料) を1件指定する。")
-        source = name
-    elif len(sources) == 1 and sources[0] != name:
-        source = sources[0]
-    else:
-        raise ValueError("生成した Excel の [生成元](別の原本) または独立原本の [原本照合](照合資料) が必要。")
-    try:
-        versions = workbook_sources(root, root / name, root / source)
-    except MissingWorkbookProvenance:
-        if not originals and len(reports) != 1:
-            raise ValueError("RDC の社内用 Excel は現行版で再出力する。独自・顧客用は [照合記録](照合資料) を指定する。")
-        manual_excel_review(root, name, (originals or reports)[0], {path: evidence[path] for path in (source, name)})
-    else:
-        evidence.update(versions)
-
-
 def review(root, work, phase, scope, plan):
     """Check this gate's due rows and collect exact reviewed versions for future status checks."""
     version, request, rows, record_hash = read_record(root, plan["record"], work)
     items = targets(rows)
     compare_plan(plan, version, request, items)
-    check_deliverables(plan, rows)
     selected = {area: rows[area] for area in review_areas(scope, phase)}
     checked = {"rows": selected, "absent": [], "handoffs": []}
     evidence = {}
@@ -383,10 +260,6 @@ def review(root, work, phase, scope, plan):
                     if after == plan["targets"][name]["before"]:
                         raise ValueError("着手時の版から未更新。")
                     evidence[name] = after
-                    if (path.suffix.lower() == ".xlsx" and
-                            (area == "リリース・生成物" or name in plan.get("books", {})
-                             or path.parent == root / "books" or any(label in {"生成元", "原本照合"} for label, _ in links))):
-                        check_excel(root, name, links, evidence)
             except (OSError, ValueError) as error:
                 problems.append(f"変更影響 {area} / {name} — {error}")
     if phase == scope[-1]:

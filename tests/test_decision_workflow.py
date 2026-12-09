@@ -1,4 +1,4 @@
-"""Exercise a single booking ledger through the installed gate, customer view and final report."""
+"""Exercise a single booking ledger through the installed gate and final report."""
 
 import json
 import os
@@ -8,8 +8,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from xml.etree import ElementTree
-from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,12 +58,9 @@ class InstalledBookingProject(unittest.TestCase):
         return self.command("uv", "run", self.scripts / "check_phase_gate.py", action,
                             "--work-id", work, "--phase", phase, *options, expected=expected)
 
-    def customer_rows(self):
-        self.command("uv", "run", self.scripts / "export_excel.py", "--audience", "customer", self.log)
-        with ZipFile(self.root / "books/顧客確認事項一覧.xlsx") as book:
-            sheet_names = ElementTree.fromstring(book.read("xl/workbook.xml")).findall(".//{*}sheet")
-            return {s.get("name"): "".join(ElementTree.fromstring(
-                book.read(f"xl/worksheets/sheet{i}.xml")).itertext()) for i, s in enumerate(sheet_names, 1)}
+    def issue_state(self, ticket):
+        state = self.command(sys.executable, self.scripts / "issue_log.py", "show", "--id", ticket)
+        return json.loads(state)["current"][0]
 
 
 class DecisionWorkflowTests(InstalledBookingProject):
@@ -90,7 +85,7 @@ class DecisionWorkflowTests(InstalledBookingProject):
         self.assertIn(question, shown.split("次に推奨する作業")[0])
         self.event("Q-021", "ask", {"確認先": "予約業務責任者"}, "--reason", "直前に表示したQ-021の取消期限の質問")
         self.assertIn("Q-021", self.gate("cancel", req, "finish", *finish, expected=1))
-        self.assertIn("Q-021", self.customer_rows()["確認待ち"])
+        self.assertEqual(self.issue_state("Q-021")["状態"], "確認待ち")
         waiting = self.command(sys.executable, "-c", REPORT, "cancel", "確認待ち", "from-ledger")
         self.assertIn("予約業務責任者", waiting.splitlines()[-1])
         self.assertIn("要件定義レビューまで", waiting.splitlines()[-1])
@@ -101,9 +96,9 @@ class DecisionWorkflowTests(InstalledBookingProject):
                    "顧客向け決定内容": "受取開始の24時間前まで。期限ちょうどを含む。", "反映先": "R-12・AC-12"},
                    "--answer-quote", "貸出準備のため24時間前まで。期限ちょうどは受け付けます。")
         self.assertIn("Q-021", self.gate("cancel", req, "finish", *finish, expected=1))
-        external = self.customer_rows()
-        self.assertNotIn("Q-021", external["確認待ち"])
-        self.assertIn("期限ちょうど", external["決定履歴"])
+        decision = self.issue_state("Q-021")
+        self.assertEqual(decision["状態"], "対応待ち")
+        self.assertIn("期限ちょうど", decision["顧客向け決定内容"])
         next_action = self.command(sys.executable, "-c", REPORT, "cancel", "保留", "from-ledger").splitlines()[-1]
         for word in ("Q-021", "開発側", "反映"):
             self.assertIn(word, next_action)
@@ -113,7 +108,7 @@ class DecisionWorkflowTests(InstalledBookingProject):
                                                "docs/requirements.md#AC-12 ← 期限ちょうどを含む", "反映確認・証跡": "期限ちょうどの受付を照合",
                    "顧客向け反映先": "R-12"}, "--evidence", doc)
         self.assertIn("通過", self.gate("cancel", req, "finish", *finish))
-        self.assertIn("R-12", self.customer_rows()["決定履歴"])
+        self.assertIn("R-12", self.issue_state("Q-021")["顧客向け反映先"])
         self.assertTrue(self.command(sys.executable, "-c", REPORT, "cancel", "完了", "追加作業なし")
                         .strip().endswith("追加作業なし"))
 
@@ -129,7 +124,7 @@ class DecisionWorkflowTests(InstalledBookingProject):
         self.gate("storage", phase, "start", "--mode", "production", "--scope", f"{phase},implementation")
         self.assertIn("通過", self.gate("storage", phase, "finish", "--review", "confirmed",
                                      "--document", design, "--evidence", design))
-        self.assertNotIn("Q-022", "".join(self.customer_rows().values()))
+        self.assertEqual(self.issue_state("Q-022")["共有範囲"], "内部限定")
         action = "開発側が D-07 に従って予約テーブルの一意制約を実装する。"
         self.assertTrue(self.command(sys.executable, "-c", REPORT, "storage", "進行中", action)
                         .strip().endswith(action))

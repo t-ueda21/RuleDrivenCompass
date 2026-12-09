@@ -1,4 +1,4 @@
-"""Exercise installed design review and workbook export with real phase documents."""
+"""Exercise installed design review with real phase documents."""
 
 import base64
 import os
@@ -8,8 +8,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from shutil import copytree
-from xml.etree import ElementTree
-from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -135,17 +133,3 @@ class DesignArtifactTests(unittest.TestCase):
                             encoding="utf-8")
         (self.doc.parent / "database-design.md").unlink()
         self.assertIn("通過", self.finish_detail())
-
-    def test_xlsx_embeds_figures_and_adds_db_to_the_design_book(self):
-        # Use already-rendered local PNGs for the no-Mermaid-runtime path.
-        for file, name in ((self.doc, "booking-sequence"), (self.doc.parent / "database-design.md", "booking-model")):
-            file.write_text(file.read_text(encoding="utf-8").replace(name + ".mmd", name + ".png"), encoding="utf-8")
-            (self.doc.parent / "figures" / (name + ".png")).write_bytes(PNG)
-        self.call("uv", "run", self.scripts / "export_excel.py", self.doc)
-        book, = (self.root / "books").glob("*.xlsx")
-        with ZipFile(book) as archive:
-            pages = ElementTree.fromstring(archive.read("xl/workbook.xml")).findall(".//{*}sheet")
-            self.assertEqual([s.get("name") for s in pages[:2]], ["タイトル", "変更履歴"])
-            self.assertIn("テーブル定義", [s.get("name") for s in pages])
-            self.assertEqual(len([n for n in archive.namelist() if n.startswith("xl/media/")]), 2)
-            self.assertTrue(any("drawing" in n for n in archive.namelist()))

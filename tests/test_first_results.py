@@ -12,8 +12,6 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from xml.etree import ElementTree
-from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -506,7 +504,7 @@ class FirstResultTests(unittest.TestCase):
                 self.assertIn(field, checked.stderr)
                 self.assertIn(field, self.finish(expected=1)[1])
 
-    def test_case_format_excel_has_line_breaks_in_case_and_run_cells(self):
+    def test_markdown_preserves_case_and_run_conditions(self):
         self.start()
         self.document(PHASE, ["C1"])
         case_title = "試験ケース（必須）"
@@ -519,25 +517,11 @@ class FirstResultTests(unittest.TestCase):
         self.result(run)
         self.document(PHASE, ["C1"], {**sections(self.report()), **case}, run)
         self.finish()
-        (self.root / ".compass/README.md").write_text("# Compass\n", encoding="utf-8")
-        exported = subprocess.run(
-            ["uv", "run", str(GATE.with_name("export_excel.py")), self.doc.name, "-o", "試験票.xlsx"],
-            cwd=self.root, capture_output=True, encoding="utf-8",
-            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
-        )
-        self.assertEqual(exported.returncode, 0, exported.stdout + exported.stderr)
-        rows = []
-        with ZipFile(self.root / "books/試験票.xlsx") as book:
-            for name in book.namelist():
-                if name.startswith("xl/worksheets/") and name.endswith(".xml"):
-                    for row in ElementTree.fromstring(book.read(name)).findall(".//{*}row"):
-                        rows.append(["".join(cell.itertext()) for cell in row])
-        expected_steps = STEPS.replace("<br>", "\n").replace("数量0", "区分 2. A|B<br>C")
-        for key in ("C1", run):
-            matching = [row for row in rows if row[0] == key and expected_steps in row]
-            self.assertEqual(len(matching), 1, key)
-            for field in (PRECONDITIONS, EXPECTED):
-                self.assertIn(field.replace("<br>", "\n"), matching[0])
+        report = sections(self.doc.read_text(encoding="utf-8"))
+        for title, key in ((case_title, "C1"), (GENERATED[0], run)):
+            row = next(line for line in report[title].splitlines() if line.startswith(f"| {key} |"))
+            for value in (PRECONDITIONS, STEPS.replace("数量0", literal), EXPECTED):
+                self.assertIn(value, row)
 
     def test_new_plan_and_its_retries_require_numbered_three_column_cases(self):
         self.start()

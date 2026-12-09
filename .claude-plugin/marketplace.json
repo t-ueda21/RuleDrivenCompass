@@ -9,7 +9,7 @@
     {
       "name": "compass",
       "source": "./plugins/compass",
-      "description": "プロジェクトにRDCの工程Skill、技術ガイド、テンプレート、検証・Excel出力を導入する。"
+      "description": "プロジェクトにRDCの工程Skill、技術ガイド、Markdownテンプレート、工程ゲートを導入する。"
     }
   ]
 }

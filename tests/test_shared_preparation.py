@@ -12,7 +12,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import test_first_results as trials
-from test_excel_books import workbook_contents
 from test_plugin_setup import SETUP
 
 
@@ -153,15 +152,11 @@ class SharedPreparationTests(unittest.TestCase):
         report = self.gate("test-report")
         self.assertIn("| 初回 | 3 | 1 | 0 | 0 | 2 | 0 | 0 |", report)
         self.assertIn("| 最終 | 3 | 3 | 0 | 0 | 0 | 0 | 0 |", report)
-        self.cli("export_excel.py", "--defects")
-        books = self.root / "books"
-        self.assertEqual({p.name for p in books.glob("*.xlsx")},
-                         {f"{phase}不具合管理表.xlsx" for phase in ("単体試験", "結合試験", "総合試験")})
-        for phase in ("単体試験", "結合試験", "総合試験"):
-            sheets, contents = workbook_contents(books / f"{phase}不具合管理表.xlsx")
-            self.assertEqual(sheets, ["タイトル", "変更履歴", "不具合一覧", "観測・再試験", "処置履歴"])
-            self.assertEqual(prep in contents, phase == "結合試験")
-            self.assertEqual(key in contents, phase == "結合試験")
+        self.cli("defect_tracking.py", "report")
+        for phase in ("unit-testing", "integration-testing", "system-testing"):
+            contents = (self.records / f"{phase}-defect-log.md").read_text(encoding="utf-8")
+            self.assertEqual(prep in contents, phase == "integration-testing")
+            self.assertEqual(key in contents, phase == "integration-testing")
 
     def test_cached_success_is_scoped_and_product_assertion_is_separate(self):
         (self.root / "stock.csv").write_text("sku,count\na,0\n")

@@ -1,4 +1,4 @@
-"""Local design artifacts shared by the phase checker and Excel exporter."""
+"""Resolve and validate the local design artifacts used by phase gates."""
 
 import hashlib
 import re

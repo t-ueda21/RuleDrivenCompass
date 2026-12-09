@@ -1,9 +1,9 @@
 """Exercise post-release changes through the regular work ID, gate and status commands."""
 
 import hashlib
+import json
 import shutil
 import unittest
-from io import BytesIO
 from zipfile import ZipFile
 
 import test_issue_phase_gate
@@ -221,82 +221,22 @@ class ChangeControlTests(unittest.TestCase):
         self.assertIn("着手可", self.start(work="unrelated"))
         self.assertIn("変更", self.start("--input-evidence", "release.md", work="next", expected=1))
 
-    def test_internal_excel_must_match_the_latest_source_at_release_and_after_reapproval(self):
-        self.write(".compass/README.md", "案件")
-        self.rows["リリース・生成物"] = [
-            ["追加", "books/設計書.xlsx", "納品する設計Excel", "内容照合 [生成元](design.md)"]
-        ]
+    def test_preexisting_excel_export_does_not_block_markdown_release(self):
+        source = self.root / "design.md"
+        files = {hashlib.sha256(b"design.md").hexdigest(): hashlib.sha256(source.read_bytes()).hexdigest()}
+        record = json.dumps({"format": 1, "files": files})
+        book = self.root / "books" / "旧配布資料.xlsx"
+        book.parent.mkdir()
+        with ZipFile(book, "w") as archive:
+            archive.writestr("xl/workbook.xml", "<workbook/>")
+            archive.writestr("docProps/custom.xml", '<Properties><property name="RDC.Export">1</property>'
+                             f'<property name="RDC.Export.0">{record}</property></Properties>')
+        previous = book.read_bytes()
         self.record_change()
         self.start()
-        self.write("design.md", "# 設計書\n\nB-01 重複検出\n")
-        code, output = self.release.command("export_excel.py", "design.md", "-o", "books/設計書.xlsx")
-        self.assertEqual(code, 0, output)
-        self.write("design.md", "# 設計書\n\nB-01 重複は同じ受付IDを返す\n")
-        self.assertIn("設計書.xlsx", self.finish(expected=1))
-        code, output = self.release.command("export_excel.py", "design.md", "-o", "books/設計書.xlsx")
-        self.assertEqual(code, 0, output)
-        self.finish()
-        self.write("design.md", "# 設計書\n\nB-01 重複は既存の受付画面に遷移する\n")
-        self.assertIn("公開可否 保留", self.gate("status"))
-        self.assertIn("設計書.xlsx", self.finish(expected=1))
-
-    def test_independent_workbook_needs_an_explicit_review_of_source_and_output_hashes(self):
-        self.rows["リリース・生成物"] = [
-            ["追加", "books/customer.xlsx", "顧客指定の配布書式", "内容を確認 [生成元](design.md)"]
-        ]
-        self.record_change()
-        self.start()
-        design = self.write("design.md", "異なる受付ルール")
-        output = self.root / "books/customer.xlsx"
-        output.parent.mkdir()
-        shutil.copyfile(test_release_publication.FRAMEWORK / "workflow/phase/investigation/references/cost-estimate.xlsx", output)
-        self.assertIn("customer.xlsx", self.finish(expected=1))
-        entry = self.rows["リリース・生成物"][0]
-        entry[-1] += " [照合記録](review.md)"
-        self.record_change()
-        self.write("review.md", "B12に受付の件数。 " + hashlib.sha256(output.read_bytes()).hexdigest())
-        self.assertIn("design.md", self.finish(expected=1))
-        self.write("review.md", "タイトル!A1 サービス別コスト試算表の表題を確認。\n" +
-                   "\n".join(hashlib.sha256(p.read_bytes()).hexdigest() for p in (design, output)))
-        self.finish()
-        self.write("design.md", "変更後のルール")
-        self.assertIn("design.md", self.finish(expected=1))
-
-    def test_discovered_standard_workbook_must_be_listed_or_explicitly_retired(self):
-        self.write(".compass/README.md", "案件")
-        self.write("design.md", "# 設計書\n\nB-01 受付の設計\n")
-        self.write("other.md", "# 他案件\n\n別製品の契約\n")
-        for source, output in (("design.md", "納品設計.xlsx"), ("other.md", "他案件.xlsx")):
-            code, result = self.release.command("export_excel.py", source, "-o", "books/" + output)
-            self.assertEqual(code, 0, result)
-        self.record_change()
-        held = self.start(expected=1)
-        self.assertIn("納品設計.xlsx", held)
-        self.assertNotIn("他案件.xlsx", held)
-        book = self.root / "books/納品設計.xlsx"
-        old = book.read_bytes()
-        book.unlink()  # Removing the evidence cannot clear an identified delivery from the checklist.
-        self.assertIn("納品設計.xlsx", self.start(expected=1))
-        book.write_bytes(old)
-        self.rows["リリース・生成物"] = [["影響なし", "books/納品設計.xlsx", "v1サポート専用で次版の納品物から除外", ""]]
-        self.record_change()
-        self.start()
-        self.write("design.md", "# 設計書\n\nB-01 新版の受付設計\n")
-        self.finish()
-
-    def test_signed_workbook_listed_as_the_design_itself_still_checks_its_source(self):
-        self.write(".compass/README.md", "案件")
-        self.write("design.md", "# 設計書\n\n旧版の仕様\n")
-        code, result = self.release.command("export_excel.py", "design.md", "-o", "books/design.xlsx")
-        self.assertEqual(code, 0, result)
-        self.rows["基本設計"].append(["更新", "books/design.xlsx", "Excelの設計書を配布", "照合 [生成元](design.md)"])
-        self.record_change()
-        self.start()
-        self.write("design.md", "# 設計書\n\n中間仕様\n")
-        code, result = self.release.command("export_excel.py", "design.md", "-o", "books/design.xlsx")
-        self.assertEqual(code, 0, result)
-        self.write("design.md", "# 設計書\n\n最終仕様\n")
-        self.assertIn("design.xlsx", self.finish(expected=1))
+        self.write("design.md", "B-01 重複時は既存の受付IDを返す。")
+        self.assertIn("公開可否 公開可", self.finish())
+        self.assertEqual(book.read_bytes(), previous)
 
     def test_declaring_a_record_after_a_completed_ordinary_gate_requires_entry_in_status(self):
         self.start()
@@ -312,24 +252,6 @@ class ChangeControlTests(unittest.TestCase):
         self.record_change(path=self.root / name)
         self.start("--change-record", name)
         self.assertIn("design.md", self.finish(expected=1))
-
-    def test_standalone_original_excel_accepts_a_review_of_its_real_sheet_without_a_markdown_source(self):
-        self.rows["基本設計"].clear()
-        self.rows["リリース・生成物"] = [["追加", "books/cost.xlsx", "料金試算基準を納品", "単価台帳を確認 [原本照合](review.md)"]]
-        self.record_change()
-        self.start()
-        book = self.root / "books/cost.xlsx"
-        book.parent.mkdir()
-        shutil.copyfile(test_release_publication.FRAMEWORK / "workflow/phase/investigation/references/cost-estimate.xlsx", book)
-        version = hashlib.sha256(book.read_bytes()).hexdigest()
-        for check in ("", "架空!A1 基準額を確認", "タイトル!A1"):
-            self.write("review.md", version + "\n" + check)
-            self.assertIn("cost.xlsx", self.finish(expected=1))
-        self.write("review.md", version + "\nタイトル!A1 サービス別コスト試算表の表題を確認")
-        self.finish()
-        self.rows["リリース・生成物"][0][-1] = "内容を照合 [生成元](books/cost.xlsx) [照合記録](review.md)"
-        self.record_change()
-        self.assertIn("cost.xlsx", self.finish(expected=1))
 
     def test_design_and_an_unaffected_database_file_can_share_the_same_classification(self):
         self.rows["基本設計"].clear()
@@ -357,23 +279,3 @@ class ChangeControlTests(unittest.TestCase):
         self.start("--change-record", "outside-default.md", "--input-evidence", "missing.txt", expected=1)
         self.start()
         self.assertIn("design.md", self.finish(expected=1))
-
-    def test_an_old_standard_workbook_is_reviewed_only_when_title_and_cover_match(self):
-        self.write(".compass/README.md", "案件")
-        self.write("design.md", "# 基本設計書\n\nB-01 現行設計\n")
-        code, result = self.release.command("export_excel.py", "design.md", "-o", "books/基本設計書.xlsx")
-        self.assertEqual(code, 0, result)
-        path = self.root / "books/基本設計書.xlsx"
-        with ZipFile(BytesIO(path.read_bytes())) as current, ZipFile(path, "w") as legacy:
-            for item in current.infolist():
-                body = current.read(item)
-                if item.filename == "docProps/custom.xml":
-                    body = b'<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"/>'
-                legacy.writestr(item, body)
-        self.record_change()
-        self.assertIn("基本設計書.xlsx", self.start(expected=1))
-        self.rows["リリース・生成物"] = [["影響なし", "books/基本設計書.xlsx", "旧版サポート専用の保存資料", ""]]
-        self.record_change()
-        self.start()
-        self.write("design.md", "# 基本設計書\n\nB-01 新しい設計")
-        self.finish()

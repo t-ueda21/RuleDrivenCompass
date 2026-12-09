@@ -98,8 +98,7 @@ class TargetTraceTests(unittest.TestCase):
         self.assertTrue(any("EXTRA" in p and "標準" in p for p in problems), problems)
 
     def test_manual_evidence_identifies_the_original_version_location_and_reviewer(self):
-        workbook = SCRIPTS.parents[1] / "workflow/phase/investigation/references/cost-estimate.xlsx"
-        version = self.source("資料/原本.xlsx", workbook.read_bytes())
+        version = self.source("資料/原本.xlsx", b"Versioned upstream workbook evidence")
         text_version = self.source("other.txt", "利用条件は原本の第8項に従う。\n")
         self.sources[str(self.root / "資料/原本.xlsx")] = self.sources.pop("資料/原本.xlsx")
         self.source("standard.md", f"## {HEADING}\n\n| {COLUMN} |\n|---|\n| STD-1 起動 |\n")

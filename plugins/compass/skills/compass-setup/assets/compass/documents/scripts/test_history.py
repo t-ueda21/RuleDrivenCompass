@@ -540,7 +540,7 @@ def command_actual(capture, run, status):
                     or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]", actual)):
                 continue
             if len(actual) + len(status) + 1 > 32767:
-                continue  # The observation and exit status share an Excel cell.
+                continue  # Oversized observations remain available in the evidence log.
             if observation is not None:
                 return status  # Multiple observations for this trial have no unique summary.
             observation = actual.strip()

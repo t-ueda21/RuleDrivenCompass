@@ -1,4 +1,4 @@
-"""Public CLI acceptance of the booking contract, trial journal and exported defect history."""
+"""Public CLI acceptance of the booking contract, trial journal and defect ledgers."""
 
 import difflib
 import re
@@ -7,8 +7,6 @@ import sys
 import unittest
 from itertools import chain
 from string import Template
-from xml.etree import ElementTree
-from zipfile import ZipFile
 
 import test_external_readiness as external
 import test_first_results as trials
@@ -22,22 +20,6 @@ ASSETS = FIXTURES.parent / "booking_trial"
 CONTENT = ("前提", "手順", "期待結果")
 
 
-def workbook_table(path, sheet, column):
-    with ZipFile(path) as book:
-        sheets = ElementTree.fromstring(book.read("xl/workbook.xml")).findall(".//{*}sheet")
-        number = next(i for i, page in enumerate(sheets, 1) if page.get("name") == sheet)
-        data = ElementTree.fromstring(book.read(f"xl/worksheets/sheet{number}.xml"))
-        rows = {
-            int(row.get("r")): ["".join(cell.itertext()) for cell in row.findall("{*}c")]
-            for row in data.findall(".//{*}row")
-        }
-    start, headers = next((i, cells) for i, cells in rows.items() if column in cells)
-    records = []
-    while (cells := rows.get(start + len(records) + 1)) and len(cells) == len(headers):
-        records.append(dict(zip(headers, cells)))
-    return records
-
-
 class BookingContractTrialTests(InstalledBookingProject):
     def journal(self, command, *args, expected=0):
         return self.command("uv", "run", self.scripts / "check_phase_gate.py", command,
@@ -47,7 +29,7 @@ class BookingContractTrialTests(InstalledBookingProject):
         return self.journal("test-run", "--phase", PHASE, "--case-id", CASE, "--version", version,
                             *options, "--", "python", "check_duplicate.py", expected=expected)
 
-    def test_booking_conflict_from_contract_to_both_workbooks(self):
+    def test_booking_conflict_from_contract_to_both_reports(self):
         shutil.copytree(ASSETS / "src", self.root / "src")
         shutil.copy2(ASSETS / "check_duplicate.py", self.root)
         doc = self.root / "docs/integration-testing.md"
@@ -116,34 +98,34 @@ class BookingContractTrialTests(InstalledBookingProject):
                                   "--review", "confirmed")
         self.assertIn("通過", completion)
         self.assertIn(f"{PHASE} 通過", self.journal("status"))
-        self.command("uv", "run", self.scripts / "export_excel.py", doc, ".compass/records/integration-testing-defect-log.md")
-        self.check_workbooks(first, last, defect)
+        self.check_reports(doc, first, last, defect)
 
-    def check_workbooks(self, first, last, defect):
+    def check_reports(self, document, first, last, defect):
         earlier, later = first["実行 ID"], last["実行 ID"]
-        books = self.root / "books"
-        integration, defects = books / "結合試験書.xlsx", books / "結合試験不具合管理表.xlsx"
-        case, = workbook_table(integration, "試験ケース", "接続した要素・境界")
-        self.assertTrue(all(s.startswith("- ") for k in ("前提", "期待結果") for s in case[k].splitlines()))
-        self.assertEqual([len(case[k].splitlines()) for k in CONTENT], [2, 3, 3])
-        steps = case["手順"].splitlines()
+        integration = trials.sections(document.read_text(encoding="utf-8"))
+        path = self.root / ".compass/records/integration-testing-defect-log.md"
+        defects = trials.sections(path.read_text(encoding="utf-8"))
+        case, = trials.table_records(integration["試験ケース（必須）"])
+        self.assertTrue(all(s.startswith("- ") for k in ("前提", "期待結果") for s in case[k].split("<br>")))
+        self.assertEqual([len(case[k].split("<br>")) for k in CONTENT], [2, 3, 3])
+        steps = case["手順"].split("<br>")
         self.assertEqual([s[:3] for s in steps], ["1. ", "2. ", "3. "])
         for step in steps[:2]:
             self.assertIn("備品ID 17・受取枠ID 3", step)
-        executions = workbook_table(integration, "実行結果", "ログ・証跡の参照先")
-        observations = workbook_table(defects, "観測・再試験", "実測・阻害理由")
+        executions = trials.table_records(integration["実行結果（必須）"])
+        observations = trials.table_records(defects["観測と再試験"])
         self.assertEqual([r["実行 ID"] for r in executions], [earlier, later])
         self.assertEqual([r["RUN"] for r in observations], [earlier, later])
         for row in [case, *executions, *observations]:
             self.assertFalse(any("入力" in name for name in row))
             self.assertEqual([row[key] for key in CONTENT], [case[key] for key in CONTENT])
         for trial, run, observation in zip((first, last), executions, observations):
-            actual = trial["実際の結果"].replace("<br>", "\n")
+            actual = trial["実際の結果"]
             self.assertEqual(run["実際の結果"], actual)
             self.assertEqual(observation["実測・阻害理由"], actual)
             self.assertEqual(observation["保存証跡"], trial["ログ・証跡の参照先"])
             self.assertEqual(observation["不具合 ID"], defect)
-        item, = workbook_table(defects, "不具合一覧", "観測判定")
+        item, = trials.table_records(defects["不具合一覧"])
         self.assertEqual([item[k] for k in ("不具合 ID", "発見 RUN", "状態", "分類", "修正版", "処置を確認した RUN")],
                          [defect, earlier, "解決", "製品実装", "booking-1.0.1", later])
 

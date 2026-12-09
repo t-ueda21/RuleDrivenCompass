@@ -90,8 +90,7 @@ def check_plugin_entries(manifest: dict, files: dict[str, bytes]) -> None:
         raise ValueError("Codex Stop hook の報告検査スクリプトを確認する")
     for name in ("documents/scripts/issue_log.py", "documents/scripts/issue_store.py", "documents/scripts/gate_snapshot.py",
                  "workflow/postflight/scripts/report.py", "workflow/postflight/references/report.schema.json",
-                 "workflow/scripts/run_codex.py", "documents/scripts/design_files.py", "documents/scripts/excel_figures.py",
-                 "documents/scripts/excel_provenance.py", "documents/scripts/change_control.py",
+                 "workflow/scripts/run_codex.py", "documents/scripts/design_files.py", "documents/scripts/change_control.py",
                  "documents/scripts/phase_obligations.py", "documents/scripts/decision_contents.py", "documents/phase-decisions.md",
                  "workflow/change-control/SKILL.md", "workflow/change-control/references/change-impact-template.md",
                  "documents/scripts/readiness.py", "documents/scripts/defect_tracking.py", "documents/scripts/rdc_dates.py",

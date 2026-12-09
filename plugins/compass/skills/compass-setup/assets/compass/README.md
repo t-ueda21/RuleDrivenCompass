@@ -18,8 +18,7 @@
 | 試験時の不合格・判定不能・実施不能から原因と再試験をたどる | [不具合管理の手順](documents/defect-tracking.md) |
 | 全工程で後の作業に影響する未決事項を発見したとき、判断・反映を記録するとき | [課題管理 Skill](workflow/issue-tracking/SKILL.md) |
 | 結果報告 | [作業後 Skill](workflow/postflight/SKILL.md) |
-| 工程判定・文書の記録・確認・Excel出力 | [共通の文書手順](documents/README.md) |
-| 図を含む文書のExcel化 | [Excel出力手順](documents/excel-export.md)。Mermaidは該当シートに図として埋め込み、出力したブックで表示を確認する。 |
+| 工程判定・文書の記録と確認 | [共通の文書手順](documents/README.md) |
 | 案件ごとの課題台帳・工程判定 | [記録の作成方法と保存先](records/README.md) |
 
 ## 適用条件

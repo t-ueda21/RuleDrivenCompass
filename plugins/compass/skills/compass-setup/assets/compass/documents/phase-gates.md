@@ -26,7 +26,7 @@ uv run .compass/documents/scripts/check_phase_gate.py start --work-id change-42 
 uv run .compass/documents/scripts/check_phase_gate.py start --work-id booking-cancel-48h --mode production --scope requirements-definition,basic-design,detailed-design,implementation,unit-testing,integration-testing,system-testing,release --phase requirements-definition --post-release
 ```
 
-`finish` は変更対象と変更前の版を照合する。更新漏れ、欠落、未確認の証跡があれば該当工程を保留する。通過後に対象資料が再変更された場合は `status` で確認し、必要な工程を再判定する。リリースでは影響先を全件照合し、原本・図に対して古い納品用Excelや未完了の引継ぎがあれば保留する。ファイルの変更は版確認の根拠。要件と設計の意味の一致は担当者が改訂箇所・試験結果を照合する。
+`finish` は変更対象と変更前の版を照合する。更新漏れ、欠落、未確認の証跡があれば該当工程を保留する。通過後に対象資料が再変更された場合は `status` で確認し、必要な工程を再判定する。リリースでは変更影響記録に登録した全対象を照合し、更新漏れや未完了の引継ぎがあれば保留する。ファイルの変更は版確認の根拠。要件と設計の意味の一致は担当者が改訂箇所・試験結果を照合する。
 
 ### 外部サービス・実機の準備
 

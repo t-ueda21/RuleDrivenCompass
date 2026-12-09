@@ -20,4 +20,4 @@ description: Track human confirmations, decisions and their reflection in the pr
 ## 案件で必要な場合
 
 - **工程ゲート**　判断を必要とする工程・時点、作業 ID、決定責任者を指定する。[工程ゲート](../../documents/phase-gates.md)
-- **Excel出力**　`books/課題管理表.xlsx` は「タイトル」「変更履歴」「課題一覧」の3シート。顧客用の出力を依頼された場合は、共有を許可した文面だけを `books/顧客確認事項一覧.xlsx` に出力する。[Excel出力手順](../../documents/excel-export.md)
+- **顧客への共有**　承認された公開用の質問・決定内容・反映先を使用する。[顧客共有の記録](references/recording.md#公開文面と記録の維持)

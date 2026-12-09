@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["markdown-it-py==4.0.0", "openpyxl==3.1.5", "pillow>=10.4,<14"]
+# dependencies = ["markdown-it-py==4.0.0", "pillow>=10.4,<14"]
 # ///
 """Check and record RDC phase entry and completion decisions."""
 

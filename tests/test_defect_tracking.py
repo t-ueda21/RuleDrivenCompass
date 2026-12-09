@@ -1,4 +1,4 @@
-"""Exercise the phase defect ledgers from the public trial, defect and Excel CLIs."""
+"""Exercise the phase defect ledgers from the public trial and defect CLIs."""
 
 import hashlib
 import json
@@ -9,15 +9,11 @@ import subprocess
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from xml.etree import ElementTree
-from zipfile import ZipFile
 
 import test_first_results as trials
-from test_excel_books import workbook_contents
 
 
 DEFECT = trials.GATE.with_name("defect_tracking.py")
-EXPORT = trials.GATE.with_name("export_excel.py")
 PHASE_NAMES = {"unit-testing": "単体試験", "integration-testing": "結合試験", "system-testing": "総合試験"}
 LEGACY_COLUMNS = {
     "変更履歴": ("記録日時（UTC）", "不具合 ID", "変更内容"),
@@ -144,19 +140,15 @@ class DefectTrackingTests(unittest.TestCase):
             self.assertIn(value, before)
         self.assertIn(f"| C1 | {first} | 不合格 | {last} | 合格 |", self.trials.report())
 
-    def test_defect_excel_keeps_the_literal_input_of_its_numbered_step(self):
+    def test_defect_ledger_keeps_the_literal_input_of_its_numbered_step(self):
         doc = self.trials.doc
         doc.write_text(doc.read_text(encoding="utf-8").replace(
             "数量0を登録する", "区分 `2. A\\|B<br>C & <x>` を登録する"), encoding="utf-8")
         self.start()
         self.trials.result(self.trials.begin("C1"), "不合格", "区分が登録できなかった")
-        self.cli(EXPORT, self.ledger)
-        with ZipFile(self.root / "books/結合試験不具合管理表.xlsx") as book:
-            sheet = ElementTree.fromstring(book.read("xl/worksheets/sheet4.xml"))
-            rows = [["".join(c.itertext()) for c in row.findall("{*}c")] for row in sheet.findall(".//{*}row")]
-        headers = next(row for row in rows if "実測・阻害理由" in row)
-        observed = next(row for row in rows if "区分が登録できなかった" in row)
-        self.assertIn("区分 2. A|B<br>C & <x> を登録する", observed[headers.index("手順")])
+        report = trials.sections(self.ledger_text())["観測と再試験"]
+        row = next(line for line in report.splitlines() if "区分が登録できなかった" in line)
+        self.assertIn(r"区分 `2. A\|B<br>C & <x>` を登録する", row)
 
     def test_shared_cause_requires_retest_of_each_affected_phase_and_case(self):
         scope = trials.PHASE + ",system-testing"
@@ -228,7 +220,7 @@ class DefectTrackingTests(unittest.TestCase):
         self.assertIn(f"| C1 | {a} | 不合格 | {a} | 合格 | 再判定 |", self.trials.report())
         self.assertIn(f"| C2 | {b} | 不合格 | {b} | 不合格 |", self.trials.report())
 
-    def test_phase_gate_detects_missing_projection_and_report_rebuilds_it_for_excel(self):
+    def test_phase_gate_detects_missing_projection_and_report_rebuilds_it(self):
         self.start()
         self.trials.result(self.trials.begin("C1"), "不合格", "1件残った")
         self.trials.result(self.trials.begin("C2"))
@@ -250,18 +242,12 @@ class DefectTrackingTests(unittest.TestCase):
             self.assertIn(value, self.ledger_text())
         self.trials.finish()
         self.assertEqual(unrelated.read_text(encoding="utf-8"), "単体試験の作業中の表")
-        self.cli(EXPORT, self.ledger)
-        names, content = workbook_contents(self.root / "books/結合試験不具合管理表.xlsx")
-        self.assertEqual(names, ["タイトル", "変更履歴", "不具合一覧", "観測・再試験", "処置履歴"])
-        self.assertIn("1件残った", content)
-        self.assertIn(last, content)
-        with ZipFile(self.root / "books/結合試験不具合管理表.xlsx") as book:
-            sheet = ElementTree.fromstring(book.read("xl/worksheets/sheet4.xml"))
-            rows = [["".join(cell.itertext()) for cell in row.findall("{*}c")] for row in sheet.findall(".//{*}row")]
-        headings = next(row for row in rows if "実測・阻害理由" in row)
-        observed = dict(zip(headings, next(row for row in rows if "1件残った" in row)))
-        self.assertEqual([observed.get(h) for h in ("前提", "手順", "期待結果")],
-                         [v.replace("<br>", "\n") for v in (trials.PRECONDITIONS, trials.STEPS, trials.EXPECTED)])
+        report = trials.sections(self.ledger_text())["観測と再試験"]
+        observations = trials.table_records(report)
+        first = next(row for row in observations if row["実測・阻害理由"] == "1件残った")
+        self.assertTrue(any(row["RUN"] == last for row in observations))
+        self.assertEqual([first[h] for h in ("前提", "手順", "期待結果")],
+                         [trials.PRECONDITIONS, trials.STEPS, trials.EXPECTED])
         old_section = ("## 欠陥・処置（補足）\n\n"
                        "| ケース・実行 ID | 期待結果との差異 | 影響・再現条件 | 処置・再試験方針 | 課題 ID・証跡（該当時） |\n"
                        "| --- | --- | --- | --- | --- |\n"

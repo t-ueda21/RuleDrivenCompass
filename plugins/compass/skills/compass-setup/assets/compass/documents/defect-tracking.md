@@ -73,17 +73,17 @@ uv run $defect handoff --work-id change-42 --id D-000001 --reason "通知は利�
 新しく記録した不合格・判定不能・実施不能は、完了前に D-ID ごとに「解決」「再判定で解消」「例外受容」「未解決・引継ぎ」のいずれかを確かめる。重複では代表 ID の処置と全影響ケースを照合する。単に再試験が合格した場合や、原因・修正だけを登録した場合は保留となる。引継ぎでは実測と残存影響を試験書にも残す。通過後に、その処置を再調査したり確認 RUN を再判定したりした場合や、保存証跡が変わった場合は、工程状態と後続の着手判定で再確認する。旧版で保存済みの観測には確認できなかった処置を後付けしない。
 
 ```powershell
-uv run .compass/documents/scripts/export_excel.py --defects
+uv run .compass/documents/scripts/defect_tracking.py report
 ```
 
-| 工程 | Markdown（`.compass/records/` 配下） | Excel（`books/` 配下） | 配布書式 |
-| --- | --- | --- | --- |
-| 単体試験 | `unit-testing-defect-log.md` | `単体試験不具合管理表.xlsx` | [単体試験のテンプレート](templates/unit-testing-defect-log.md) |
-| 結合試験 | `integration-testing-defect-log.md` | `結合試験不具合管理表.xlsx` | [結合試験のテンプレート](templates/integration-testing-defect-log.md) |
-| 総合試験 | `system-testing-defect-log.md` | `総合試験不具合管理表.xlsx` | [総合試験のテンプレート](templates/system-testing-defect-log.md) |
+| 工程 | Markdown（`.compass/records/` 配下） | テンプレート |
+| --- | --- | --- |
+| 単体試験 | `unit-testing-defect-log.md` | [単体試験のテンプレート](templates/unit-testing-defect-log.md) |
+| 結合試験 | `integration-testing-defect-log.md` | [結合試験のテンプレート](templates/integration-testing-defect-log.md) |
+| 総合試験 | `system-testing-defect-log.md` | [総合試験のテンプレート](templates/system-testing-defect-log.md) |
 
-各ブックの順序はタイトル、変更履歴、不具合一覧、観測・再試験、処置履歴。日時は日本時間で分まで表示する。Markdownだけを作成するときは `defect_tracking.py report`、1工程に絞るときは、例えば `report --phase integration-testing` を使う。
+日時は日本時間で分まで表示する。1工程に絞るときは、例えば `report --phase integration-testing` を使う。
 
-旧版の3工程共通表がある場合は、既存のSQLite試験履歴を使って工程別の表を再出力する。旧表や既存のExcelは保存する。元の試験履歴が失われている場合は、旧表の控えと証跡から復元できる記録を先に確認する。
+旧版の3工程共通表がある場合は、既存のSQLite試験履歴を使って工程別の表を再生成する。旧表を保存する。元の試験履歴が失われている場合は、旧表の控えと証跡から復元できる記録を先に確認する。
 
-正本は `.compass/records/phase-gates.sqlite3` の追記専用の試験履歴・処置履歴で、証跡は `.compass/records/test-evidence/` に保存する。Markdown はこの2つを参照する閲覧・Excel出力用の表。更新は各 CLI を使う。Markdown の欠落・編集や出力時の中断は `report` で再生成できる。旧版の試験履歴に非合格 RUN があれば同じ ID で復元し、未登録の原因や処置は未分類・調査中とする。試行そのものの記録がない過去分の結果は不明として扱う。
+正本は `.compass/records/phase-gates.sqlite3` の追記専用の試験履歴・処置履歴で、証跡は `.compass/records/test-evidence/` に保存する。Markdown はこの2つを参照する閲覧用の表。更新は各 CLI を使う。Markdown の欠落・編集や生成時の中断は `report` で再生成できる。旧版の試験履歴に非合格 RUN があれば同じ ID で復元し、未登録の原因や処置は未分類・調査中とする。試行そのものの記録がない過去分の結果は不明として扱う。

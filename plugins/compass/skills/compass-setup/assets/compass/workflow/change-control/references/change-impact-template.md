@@ -29,7 +29,5 @@
 | 対象 | 「確認結果・証跡」の記入例 |
 | --- | --- |
 | 改訂した資料・試験 | `48時間前の受付と期限経過直後の拒否を確認。[試験結果](tests/results/cancellation.md)` |
-| RDCで生成した社内用Excel | `取消条件 B-12 と判定図を照合。[生成元](docs/basic-design.md)` |
-| 顧客指定などの独自Excel | `仕様シートB12の期限を照合。[生成元](docs/basic-design.md) [照合記録](evidence/book-review.md)`。照合記録に原本・出力のSHA-256と実際の確認箇所を記載する。 |
-| Excel自体が原本の料金試算表など | `料金台帳の単価を確認。[原本照合](evidence/cost-review.md)`。照合記録には当該ExcelのSHA-256、`料金台帳!B12` のような確認セルと結果を記載する。 |
+| 改訂した配布資料 | `配布用ガイドの取消期限と判定図を照合。[原本](docs/basic-design.md) [照合記録](evidence/delivery-review.md)` |
 | 別作業に移管する後工程 | `引継ぎ [C-43](docs/handoffs/C-43.md)` |

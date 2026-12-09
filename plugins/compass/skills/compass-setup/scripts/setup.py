@@ -24,6 +24,41 @@ BEGIN = "<!-- COMPASS-PLUGIN:START -->"
 END = "<!-- COMPASS-PLUGIN:END -->"
 # Only the unmodified, formerly distributed blank template can be retired on upgrade.
 OLD_DEFECT_TEMPLATE_SHA256 = "ac7b7357548dea8234b5622f15a9d5dfe2d4721eb4f96c2e8a7bf68a04dbd19a"
+# Retire only unchanged copies of formerly distributed Excel assets.
+RETIRED_EXCEL_FILES = {
+    "documents/excel-export.md": {
+        "0557da54d476d5b29a83666ab14d24c6497ba8521545028bc9738d83be677a38",
+        "76f3416f8e022e92c603fdfa7640815f4ee77a9826574aa4001f8f1315fe126d",
+        "c333bc6598f84e1f45e3da7cca91a052d743b1fb7d9d29af6567cd304d05104f",
+        "b46c79eb5aac703d32ebf0f1ce3ca001233c841d795a25801ff1c7674780c441",
+    },
+    "documents/excel-sheets.md": {
+        "b8656848662702162475abe29925248b0851c21d72be255e05d59842a119d20a",
+        "e223e7a0b6f0618276d54a7498efbbc0ff0550eed842d935fa65fdca15e2981e",
+        "7ebdd4cd14397bf22ae642dbb1fd06b1c62ab783e6d1494a2d69d74d6eaa32f2",
+        "e517b5a56ab0084ad6b2e05040b17be37130ca3563f4c024120e41b5cb890614",
+        "5dd7a563a0119e12bebf9f809666e68e9df6e25d281e33631955c58ed555169b",
+    },
+    "documents/scripts/export_excel.py": {
+        "4a4d964c6fd5464783f460fc9bec6d3cbc60a50a29427ba5127c2a6de9306c19",
+        "99c4ef9dbc55c8fa7946bc68c23d3ca1f81d0538b5546d620d2de7404dc966b2",
+        "907b71a5848dff81a57e5618630c9c5848ecfb59b5f03a02990b36f5e7bef977",
+        "e5d3987552def68a660e479f9a2f5bc4ce9438f776287077cdb0422e93633279",
+    },
+    "documents/scripts/excel_figures.py": {
+        "08b698ede011678ccdf7a48e72a66dafd0451418c8936c1409a25d0e32be5c38",
+        "94c79ae6371325aa3c2ac9bebc62326488e4a6a39d88d0a0b05145d3218facd1",
+        "4c38c3480cacce2c592af85b224e7807f769aad873e8b9c886f3ab89d260ecdc",
+    },
+    "documents/scripts/excel_provenance.py": {
+        "9e88284a97f02894b4675703c3f3ab0a4bb77e6f7fb3d16b7d5b40362ca03c19",
+    },
+    "workflow/phase/investigation/references/cost-estimate.xlsx": {
+        "b2b337906dd6f773e144d413c8d8c93762b7dcab891697f80a054ce50c6e76c9",
+        "1afd0634950e2211654b5f7cb526b99fc6904d277e31f1aab36791d5603b976f",
+        "76ee1034a94a4beb61c944fe5711e115a0ca12996b34eb3f10390767788cac27",
+    },
+}
 INSTRUCTION = (
     "依頼ごとに、作業を開始する前に必ず [`.compass/README.md`](.compass/README.md) を読み、"
     "案内されたワークフローの README と該当する Skill を参照する。"
@@ -154,6 +189,15 @@ def install(root: Path, update: bool) -> tuple[int, int]:
             data = legacy.read_bytes()
             if hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest() == OLD_DEFECT_TEMPLATE_SHA256:
                 changes[legacy] = (data, None)
+
+        for name, fingerprints in RETIRED_EXCEL_FILES.items():
+            path = root / ".compass" / name
+            if path in files or path.resolve() != path or not path.is_file():
+                continue
+            data = path.read_bytes()
+            raw = data.replace(b"\r\n", b"\n") if path.suffix in TEXT_SUFFIXES else data
+            if hashlib.sha256(raw).hexdigest() in fingerprints:
+                changes[path] = (data, None)
 
     agents = (root / "AGENTS.md").resolve()
     instructions = {agents: ""}
